@@ -1,6 +1,6 @@
 {
  "version": 1,
- "comment": "SILENT v0.115.0 mixed Shiv post-training plan: slot 1 preserves base checkpoint no_poison (ban), slot 2 adds shiv (prefer, 13 auto-discovered Shiv & Shiv-synergy cards).",
+ "comment": "SILENT v0.115.0 mixed Shiv post-training plan: slot 1 preserves base checkpoint no_poison (ban), slot 2 adds shiv (prefer, 13 auto-discovered Shiv cards + 5 high-frequency synergy cards + 11 Shiv/multi-attack relics, avoiding VELVET_CHOKER).",
  "character": "SILENT",
  "plans": [
   {
@@ -20,8 +20,30 @@
    "weight": 0.70,
    "mechanic_groups": ["shiv"],
    "exclude_groups": [],
-   "include_cards": [],
-   "exclude_cards": []
+   "include_cards": [
+    "AFTERIMAGE",
+    "FINISHER",
+    "STRANGLE",
+    "SERPENT_FORM",
+    "PANACHE"
+   ],
+   "exclude_cards": [],
+   "include_relics": [
+    "NINJA_SCROLL",
+    "HELICAL_DART",
+    "KUNAI",
+    "SHURIKEN",
+    "ORNAMENTAL_FAN",
+    "KUSARIGAMA",
+    "NUNCHAKU",
+    "PEN_NIB",
+    "JOSS_PAPER",
+    "IRON_CLUB",
+    "DAUGHTER_OF_THE_WIND"
+   ],
+   "avoid_relics": [
+    "VELVET_CHOKER"
+   ]
   }
  ]
 }

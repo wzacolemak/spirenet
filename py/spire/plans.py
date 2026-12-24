@@ -23,7 +23,7 @@ from numpy.typing import NDArray
 from .mechanics import discover_mechanic_groups, draftable_card_pools
 from .metrics import COUNTED, EpisodeRecord
 from .proto import Frame
-from .schema import ActionCol, CardCol, G, Kind, OptionCol, OptionKind, SeatCol, Table, Verb
+from .schema import ActionCol, CardCol, G, Kind, OptionCol, OptionKind, RelicCol, SeatCol, Table, Verb
 from .tokenize import CYCLE_BAN_SLOTS
 from .vocab import Catalog, Vocab
 
@@ -38,15 +38,21 @@ _SKIP = int(Verb.SKIP)
 _PROCEED = int(Verb.PROCEED)
 _DISCARD_POTION = int(Verb.DISCARD_POTION)
 _CARD_REWARD = int(Kind.CARD_REWARD)
+_EVENT = int(Kind.EVENT)
 _SHOP = int(Kind.SHOP)
+_TREASURE = int(Kind.TREASURE)
+_OPT_EVENT = int(OptionKind.EVENT_OPTION)
 _OPT_ALT = int(OptionKind.CARD_REWARD_ALT)
 _OPT_SHOP = int(OptionKind.SHOP_ENTRY)
+_OPT_TREASURE = int(OptionKind.TREASURE_RELIC)
 _A_VERB = int(ActionCol.VERB)
 _A_SRC_T = int(ActionCol.SRC_TABLE)
 _A_SRC_R = int(ActionCol.SRC_ROW)
 _T_CARDS = int(Table.CARDS)
+_T_RELICS = int(Table.RELICS)
 _T_OPTIONS = int(Table.OPTIONS)
 _C_ID = int(CardCol.CARD_ID)
+_R_ID = int(RelicCol.RELIC_ID)
 _O_KIND = int(OptionCol.KIND)
 _O_KEY = int(OptionCol.KEY_ID)
 _O_REF_T = int(OptionCol.REF_TABLE)
@@ -55,7 +61,11 @@ _S_CHAR = int(SeatCol.CHARACTER_ID)
 _S_DECK = int(SeatCol.DECK_COUNT)
 
 _TOP_KEYS = frozenset(("character", "plans", "comment", "version"))
-_PLAN_KEYS = frozenset(("id", "name", "mode", "weight", "mechanic_groups", "exclude_groups", "include_cards", "exclude_cards"))
+_PLAN_KEYS = frozenset((
+    "id", "name", "mode", "weight",
+    "mechanic_groups", "exclude_groups", "include_cards", "exclude_cards",
+    "include_relics", "avoid_relics",
+))
 
 
 def pack_plan_cond(cond_val: int, plan_id: int) -> int:
@@ -172,6 +182,8 @@ class PlanSpec:
     mode: str = "prefer"
     mechanic_groups: tuple[str, ...] = ()
     exclude_groups: tuple[str, ...] = ()
+    relic_ids: frozenset[int] = frozenset()
+    avoid_relic_ids: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -183,6 +195,7 @@ class PlanLibrary:
     plans: tuple[PlanSpec, ...]
     probs: NDArray[np.float64]
     shop_card_keys: frozenset[int] = frozenset()
+    shop_relic_keys: frozenset[int] = frozenset()
 
     @property
     def k(self) -> int:
@@ -350,6 +363,17 @@ class PlanLibrary:
 
         pools = draftable_card_pools(vocab, catalog)
         draftable = frozenset(int(x) for x in pools[char_id].tolist())
+        colorless_draftable: set[int] = set()
+        if catalog is not None and "card" in catalog.entries:
+            for cid in catalog.entries["card"]:
+                if cid < 2:
+                    continue
+                rec = catalog.entry("card", cid, 0)
+                if not rec or rec.get("character"):
+                    continue
+                if str(rec.get("rarity") or "") in ("Common", "Uncommon", "Rare"):
+                    colorless_draftable.add(int(cid))
+        allowed_include = draftable | colorless_draftable
         discovered = discover_mechanic_groups(vocab, catalog).get(char_id, ())
         group_map: dict[str, frozenset[int]] = {gname: frozenset(int(x) for x in arr.tolist()) for gname, arr in discovered}
         card_entries = vocab["card"].entries
@@ -390,8 +414,11 @@ class PlanLibrary:
             eg = item.get("exclude_groups", [])
             ic = item.get("include_cards", [])
             ec = item.get("exclude_cards", [])
+            ir = item.get("include_relics", [])
+            ar = item.get("avoid_relics", [])
             for fld_name, fld_val in (("mechanic_groups", mg), ("exclude_groups", eg),
-                                      ("include_cards", ic), ("exclude_cards", ec)):
+                                      ("include_cards", ic), ("exclude_cards", ec),
+                                      ("include_relics", ir), ("avoid_relics", ar)):
                 if not isinstance(fld_val, list) or not all(isinstance(s, str) and s for s in fld_val):
                     raise ValueError(f"{source} plan {name!r}: {fld_name} must be a list of non-empty strings")
 
@@ -412,23 +439,49 @@ class PlanLibrary:
                 cards.difference_update(group_map[gname])
             for cname in ic:
                 cid = _resolve_card(cname, name)
-                if cid not in draftable:
+                if cid not in allowed_include:
                     raise ValueError(f"{source} plan {name!r}: include_cards entry {cname!r} is not draftable for {character}")
                 cards.add(cid)
             for cname in ec:
                 cid = _resolve_card(cname, name)
                 cards.discard(cid)
 
-            invalid = cards - draftable
+            invalid = cards - allowed_include
             if invalid:
                 raise ValueError(f"{source} plan {name!r}: non-draftable card ids resolved: {sorted(invalid)}")
             if len(cards) < 3:
                 raise ValueError(
                     f"{source} plan {name!r}: resolved only {len(cards)} draftable cards (minimum 3 required)"
                 )
+
+            relics: set[int] = set()
+            avoid_relics: set[int] = set()
+            if ir or ar:
+                if "relic" not in vocab.categories:
+                    raise ValueError(f"{source} plan {name!r}: vocab lacks 'relic' category")
+                relic_entries = vocab["relic"].entries
+
+                def _resolve_relic(rname: str, pname: str) -> int:
+                    if not isinstance(rname, str) or not rname:
+                        raise ValueError(f"{source} plan {pname!r}: invalid relic name {rname!r}")
+                    rid = vocab.id("relic", rname)
+                    if rid < 2 or rid >= len(relic_entries) or relic_entries[rid] != rname:
+                        raise ValueError(f"{source} plan {pname!r}: unknown relic {rname!r} in vocab")
+                    return rid
+
+                relics = {_resolve_relic(rname, name) for rname in ir}
+                avoid_relics = {_resolve_relic(rname, name) for rname in ar}
+                overlap = relics & avoid_relics
+                if overlap:
+                    ov_names = sorted(relic_entries[i] for i in overlap)
+                    raise ValueError(
+                        f"{source} plan {name!r}: relic(s) in both include_relics and avoid_relics: {ov_names}"
+                    )
+
             specs.append(PlanSpec(
                 id=pid, name=name, weight=float(w), card_ids=frozenset(cards), mode=mode,
                 mechanic_groups=tuple(mg), exclude_groups=tuple(eg),
+                relic_ids=frozenset(relics), avoid_relic_ids=frozenset(avoid_relics),
             ))
 
         specs.sort(key=lambda s: s.id)
@@ -444,6 +497,7 @@ class PlanLibrary:
             plans=tuple(specs),
             probs=probs,
             shop_card_keys=_shop_buy_card_keys(vocab),
+            shop_relic_keys=_shop_buy_relic_keys(vocab),
         )
 
 
@@ -458,6 +512,17 @@ def _shop_buy_card_keys(vocab: Vocab) -> frozenset[int]:
         if 0 <= idx < len(entries) and entries[idx] == name:
             out.append(idx)
     return frozenset(out)
+
+
+def _shop_buy_relic_keys(vocab: Vocab) -> frozenset[int]:
+    """Vocab ids in ``shop_section`` corresponding to purchasable relics."""
+    if "shop_section" not in vocab.categories:
+        return frozenset()
+    entries = vocab["shop_section"].entries
+    idx = vocab.id("shop_section", "RELIC")
+    if 0 <= idx < len(entries) and entries[idx] == "RELIC":
+        return frozenset((idx,))
+    return frozenset()
 
 
 def stamp_plan_ban_history(
@@ -533,6 +598,7 @@ class PlanAdvisor:
             vocab.id("card_reward_alt", "SKIP") if "card_reward_alt" in vocab.categories else -1
         )
         self._shop_card_keys = _shop_buy_card_keys(vocab)
+        self._shop_relic_keys = _shop_buy_relic_keys(vocab)
 
     def ban_action_rows(self, frame: Frame, existing_bans: Sequence[int], plan_id: int) -> tuple[int, ...]:
         """Delegate to :meth:`PlanLibrary.ban_action_rows` with this advisor's resolved shop keys."""
@@ -542,21 +608,31 @@ class PlanAdvisor:
         """Grade ``chosen_action`` at ``frame`` under ``plan_id``.
 
         Returns:
-        - ``+1``: picked an offered plan card (at ``CARD_REWARD`` or optional ``SHOP``) when an
-          alternative choice existed;
-        - ``-1``: picked an off-plan card or skipped/proceeded while a legal plan card was offered;
-        - ``0``: plan inactive (``plan_id == 0``), ``mode == "ban"`` plan, deck at ``deck_cap``,
-          unrelated screen/action (e.g. potion discard, reroll, relic/removal), or no plan vs
-          non-plan choice available.
+        - ``+1``: picked an offered plan card (at ``CARD_REWARD`` or optional ``SHOP``) or preferred
+          relic (at ``TREASURE``, ``EVENT``, or optional ``SHOP``), or avoided an ``avoid_relics``
+          entry when a neutral alternative existed;
+        - ``-1``: picked an off-plan option or skipped/proceeded while a preferred plan card/relic
+          was offered, or picked an ``avoid_relics`` entry when an alternative existed;
+        - ``0``: plan inactive (``plan_id == 0``), ``mode == "ban"`` plan, deck at ``deck_cap``
+          for card-only screens, unrelated screen/action, or no actionable plan choice available.
         """
         if plan_id <= 0:
             return 0
         plan = self.library.by_id(plan_id)
         if plan is None or plan.mode != "prefer":
             return 0
+        has_relic_rules = bool(plan.relic_ids or plan.avoid_relic_ids)
         g = frame.gvals
         kind = int(g[G.KIND])
-        if kind != _CARD_REWARD and not (self.teach_shop and kind == _SHOP):
+        if kind == _CARD_REWARD:
+            pass
+        elif kind == _SHOP:
+            if not self.teach_shop:
+                return 0
+        elif kind == _TREASURE or kind == _EVENT:
+            if not has_relic_rules:
+                return 0
+        else:
             return 0
         seat = int(g[G.ACTING_SEAT])
         seats = frame.table(Table.SEATS)
@@ -564,7 +640,8 @@ class PlanAdvisor:
             return 0
         if int(seats[seat, _S_CHAR]) != self.library.char_id:
             return 0
-        if self.deck_cap > 0 and int(seats[seat, _S_DECK]) >= self.deck_cap:
+        at_deck_cap = self.deck_cap > 0 and int(seats[seat, _S_DECK]) >= self.deck_cap
+        if kind == _CARD_REWARD and at_deck_cap:
             return 0
         n_act = frame.n_actions
         if not (0 <= chosen_action < n_act):
@@ -607,38 +684,97 @@ class PlanAdvisor:
                 return -1
             return 0
 
-        # SHOP (teach_shop=True)
-        plan_rows = set()
-        other_rows = set()
+        if kind == _SHOP:
+            plan_rows = set()
+            other_rows = set()
+            avoid_rows: set[int] = set()
+            opts = frame.table(Table.OPTIONS)
+            relics_tbl = frame.table(_T_RELICS) if has_relic_rules else None
+            for r in range(n_act):
+                if r in banned_set:
+                    continue
+                v = int(acts[r, _A_VERB])
+                if v == _PROCEED:
+                    other_rows.add(r)
+                elif v == _CHOOSE and int(acts[r, _A_SRC_T]) == _T_OPTIONS:
+                    sr = int(acts[r, _A_SRC_R])
+                    if not (0 <= sr < len(opts)):
+                        continue
+                    if int(opts[sr, _O_KIND]) != _OPT_SHOP:
+                        continue
+                    key_id = int(opts[sr, _O_KEY])
+                    if not at_deck_cap and (not self._shop_card_keys or key_id in self._shop_card_keys):
+                        if int(opts[sr, _O_REF_T]) == _T_CARDS:
+                            rr = int(opts[sr, _O_REF_R])
+                            if 0 <= rr < len(cards):
+                                if int(cards[rr, _C_ID]) in card_ids:
+                                    plan_rows.add(r)
+                                else:
+                                    other_rows.add(r)
+                    elif has_relic_rules and self._shop_relic_keys and key_id in self._shop_relic_keys:
+                        if int(opts[sr, _O_REF_T]) == _T_RELICS and relics_tbl is not None:
+                            rr = int(opts[sr, _O_REF_R])
+                            if 0 <= rr < len(relics_tbl):
+                                rid = int(relics_tbl[rr, _R_ID])
+                                if rid in plan.relic_ids:
+                                    plan_rows.add(r)
+                                elif rid in plan.avoid_relic_ids:
+                                    avoid_rows.add(r)
+            if chosen_action in avoid_rows and (other_rows or plan_rows):
+                return -1
+            if not plan_rows or not (other_rows or avoid_rows):
+                return 0
+            if chosen_action in plan_rows:
+                return 1
+            if chosen_action in other_rows or chosen_action in avoid_rows:
+                return -1
+            return 0
+
+        # TREASURE / EVENT relic guidance (not gated by deck_cap)
+        opt_kind = _OPT_TREASURE if kind == _TREASURE else _OPT_EVENT
         opts = frame.table(Table.OPTIONS)
+        relics_tbl = frame.table(_T_RELICS)
+        pref_rows: set[int] = set()
+        avoid_rows = set()
+        neutral_rows: set[int] = set()
         for r in range(n_act):
             if r in banned_set:
                 continue
             v = int(acts[r, _A_VERB])
-            if v == _PROCEED:
-                other_rows.add(r)
-            elif v == _CHOOSE and int(acts[r, _A_SRC_T]) == _T_OPTIONS:
+            if v == _CHOOSE and int(acts[r, _A_SRC_T]) == _T_OPTIONS:
                 sr = int(acts[r, _A_SRC_R])
                 if not (0 <= sr < len(opts)):
                     continue
-                if int(opts[sr, _O_KIND]) != _OPT_SHOP:
+                if int(opts[sr, _O_KIND]) != opt_kind:
                     continue
-                if self._shop_card_keys and int(opts[sr, _O_KEY]) not in self._shop_card_keys:
-                    continue
-                if int(opts[sr, _O_REF_T]) != _T_CARDS:
-                    continue
-                rr = int(opts[sr, _O_REF_R])
-                if 0 <= rr < len(cards):
-                    if int(cards[rr, _C_ID]) in card_ids:
-                        plan_rows.add(r)
+                if int(opts[sr, _O_REF_T]) == _T_RELICS:
+                    rr = int(opts[sr, _O_REF_R])
+                    if 0 <= rr < len(relics_tbl):
+                        rid = int(relics_tbl[rr, _R_ID])
+                        if rid in plan.relic_ids:
+                            pref_rows.add(r)
+                        elif rid in plan.avoid_relic_ids:
+                            avoid_rows.add(r)
+                        else:
+                            neutral_rows.add(r)
                     else:
-                        other_rows.add(r)
-        if not plan_rows or not other_rows:
+                        neutral_rows.add(r)
+                else:
+                    neutral_rows.add(r)
+            elif v == _SKIP or v == _PROCEED:
+                neutral_rows.add(r)
+        if pref_rows and (neutral_rows or avoid_rows):
+            if chosen_action in pref_rows:
+                return 1
+            if chosen_action in neutral_rows or chosen_action in avoid_rows:
+                return -1
             return 0
-        if chosen_action in plan_rows:
-            return 1
-        if chosen_action in other_rows:
-            return -1
+        if avoid_rows and neutral_rows:
+            if chosen_action in avoid_rows:
+                return -1
+            if chosen_action in neutral_rows:
+                return 1
+            return 0
         return 0
 
 
@@ -699,6 +835,68 @@ class PlanAdvisor:
             return empty, False
         return np.asarray(plan_rows, dtype=np.int64), True
 
+    def prefer_relic_partition(
+        self,
+        frame: Frame,
+        bans: Sequence[int],
+        plan_id: int,
+        legal: NDArray[np.bool_] | None = None,
+    ) -> tuple[NDArray[np.int64], bool]:
+        """Return ``(pref_rows, has_other)`` for an eligible relic offer on TREASURE, EVENT, or (if teach_shop) SHOP."""
+        empty = np.empty(0, dtype=np.int64)
+        if plan_id <= 0:
+            return empty, False
+        plan = self.library.by_id(plan_id)
+        if plan is None or plan.mode != "prefer" or not plan.relic_ids:
+            return empty, False
+        g = frame.gvals
+        kind = int(g[G.KIND])
+        if kind == _TREASURE:
+            opt_kind = _OPT_TREASURE
+        elif kind == _EVENT:
+            opt_kind = _OPT_EVENT
+        elif kind == _SHOP and self.teach_shop:
+            opt_kind = _OPT_SHOP
+        else:
+            return empty, False
+        seat = int(g[G.ACTING_SEAT])
+        seats = frame.table(Table.SEATS)
+        if not (0 <= seat < len(seats)):
+            return empty, False
+        if int(seats[seat, _S_CHAR]) != self.library.char_id:
+            return empty, False
+        n_act = frame.n_actions
+        banned_set = set(int(b) for b in bans) if bans else ()
+        acts = frame.actions
+        opts = frame.table(Table.OPTIONS)
+        relics_tbl = frame.table(_T_RELICS)
+        pref_rows: list[int] = []
+        has_other = False
+        for r in range(n_act):
+            if r in banned_set:
+                continue
+            if legal is not None and (r >= len(legal) or not bool(legal[r])):
+                continue
+            v = int(acts[r, _A_VERB])
+            is_pref = False
+            if v == _CHOOSE and int(acts[r, _A_SRC_T]) == _T_OPTIONS:
+                sr = int(acts[r, _A_SRC_R])
+                if 0 <= sr < len(opts) and int(opts[sr, _O_KIND]) == opt_kind:
+                    key_ok = (kind != _SHOP) or (
+                        bool(self._shop_relic_keys) and int(opts[sr, _O_KEY]) in self._shop_relic_keys
+                    )
+                    if key_ok and int(opts[sr, _O_REF_T]) == _T_RELICS:
+                        rr = int(opts[sr, _O_REF_R])
+                        if 0 <= rr < len(relics_tbl) and int(relics_tbl[rr, _R_ID]) in plan.relic_ids:
+                            is_pref = True
+            if is_pref:
+                pref_rows.append(r)
+            else:
+                has_other = True
+        if not pref_rows or not has_other:
+            return empty, False
+        return np.asarray(pref_rows, dtype=np.int64), True
+
     def steer(
         self,
         frame: Frame,
@@ -710,16 +908,18 @@ class PlanAdvisor:
         eps: float,
         rng: np.random.Generator,
     ) -> tuple[int, float, float, float, float | None, bool | None]:
-        """Exact behaviour-commitment mixture ``b = (1 - eps) q + eps U_F`` at eligible ``CARD_REWARD`` frames.
+        """Exact behaviour-commitment mixture ``b = (1 - eps) q + eps U_F`` at eligible ``CARD_REWARD`` or relic offer frames.
 
         Returns ``(action, log_b(action), t_keep, t_add, policy_prob, policy_followed)``.
-        When inactive (free plan, non-CARD_REWARD, deck at cap, or no plan vs non-plan choice), returns
-        ``(action, float(logq[action]), 1.0, 0.0, None, None)``.
+        When inactive (free plan, ineligible screen, deck at cap for cards, or no plan vs non-plan choice),
+        returns ``(action, float(logq[action]), 1.0, 0.0, None, None)``.
         """
         if plan_id <= 0 or eps <= 0.0:
             return action, float(logq[action]), 1.0, 0.0, None, None
         legal = np.isfinite(logits)
         plan_rows, has_other = self.card_reward_partition(frame, bans, plan_id, legal=legal)
+        if not len(plan_rows) or not has_other:
+            plan_rows, has_other = self.prefer_relic_partition(frame, bans, plan_id, legal=legal)
         if not len(plan_rows) or not has_other:
             return action, float(logq[action]), 1.0, 0.0, None, None
         policy_prob = float(np.clip(np.exp(logq[plan_rows]).sum(), 0.0, 1.0))

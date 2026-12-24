@@ -47,6 +47,7 @@ from spire.schema import (
     MsgType,
     OptionCol,
     OptionKind,
+    RelicCol,
     Result,
     SeatCol,
     Table,
@@ -2050,3 +2051,245 @@ def test_plan_ban_overflow_override_updates_habit_override_last(
     assert ov.last[0][3] == safe_row and ov.last[0][4] == "plan_ban"
     # HabitRecorder.observe must accept the redirected action without assertion error.
     rec.observe(0, f, picked)
+
+
+def _mk_shop_with_relics(
+    vocab: Vocab,
+    shop_cids: list[int],
+    shop_rids: list[int],
+    *,
+    character: str = "SILENT",
+    deck_count: int = 12,
+) -> Frame:
+    fb = FrameBuilder(MsgType.OBS)
+    fb.episode_id = 1
+    fb.step_id = 5
+    fb.glob[G.KIND] = int(Kind.SHOP)
+    fb.glob[G.N_SEATS] = 1
+    fb.glob[G.ACTING_SEAT] = 0
+    fb.glob[G.ASCENSION] = 10
+    fb.glob[G.TOTAL_FLOOR] = 8
+    fb.glob[G.IN_COMBAT] = 0
+    fb.add(Table.SEATS, seat=0, character_id=vocab.id("character", character), hp=60, max_hp=70, alive=1,
+           deck_count=deck_count, private_visible=1)
+    for idx, cid in enumerate(shop_cids):
+        crow = fb.add(Table.CARDS, zone=int(Zone.OFFER), seat=0, pos=idx, count=1, card_id=cid, upgrade_level=0)
+        orow = fb.add(Table.OPTIONS, kind=int(OptionKind.SHOP_ENTRY), seat=0, pos=idx,
+                      key_id=vocab.id("shop_section", "CHARACTER_CARD"), ref_table=int(Table.CARDS), ref_row=crow)
+        fb.add(Table.ACTIONS, verb=int(Verb.CHOOSE_OPTION), seat=0, src_table=int(Table.OPTIONS), src_row=orow)
+    base_pos = len(shop_cids)
+    for j, rid in enumerate(shop_rids):
+        rrow = fb.add(Table.RELICS, seat=0, zone=int(Zone.OFFER), pos=base_pos + j, relic_id=rid)
+        orow = fb.add(Table.OPTIONS, kind=int(OptionKind.SHOP_ENTRY), seat=0, pos=base_pos + j,
+                      key_id=vocab.id("shop_section", "RELIC"), ref_table=int(Table.RELICS), ref_row=rrow)
+        fb.add(Table.ACTIONS, verb=int(Verb.CHOOSE_OPTION), seat=0, src_table=int(Table.OPTIONS), src_row=orow)
+    fb.add(Table.ACTIONS, verb=int(Verb.PROCEED), seat=0, src_table=-1, src_row=-1)
+    return parse_frame(fb.build(hashes=False))
+
+
+def _mk_treasure(
+    vocab: Vocab,
+    rids: list[int],
+    *,
+    character: str = "SILENT",
+    deck_count: int = 12,
+) -> Frame:
+    fb = FrameBuilder(MsgType.OBS)
+    fb.episode_id = 1
+    fb.step_id = 6
+    fb.glob[G.KIND] = int(Kind.TREASURE)
+    fb.glob[G.N_SEATS] = 1
+    fb.glob[G.ACTING_SEAT] = 0
+    fb.glob[G.ASCENSION] = 10
+    fb.glob[G.TOTAL_FLOOR] = 9
+    fb.glob[G.IN_COMBAT] = 0
+    fb.add(Table.SEATS, seat=0, character_id=vocab.id("character", character), hp=60, max_hp=70, alive=1,
+           deck_count=deck_count, private_visible=1)
+    for idx, rid in enumerate(rids):
+        rrow = fb.add(Table.RELICS, seat=0, zone=int(Zone.OFFER), pos=idx, relic_id=rid)
+        orow = fb.add(Table.OPTIONS, kind=int(OptionKind.TREASURE_RELIC), seat=0, pos=idx,
+                      key_id=0, ref_table=int(Table.RELICS), ref_row=rrow)
+        fb.add(Table.ACTIONS, verb=int(Verb.CHOOSE_OPTION), seat=0, src_table=int(Table.OPTIONS), src_row=orow)
+    return parse_frame(fb.build(hashes=False))
+
+
+def _mk_event_relics(
+    vocab: Vocab,
+    rids: list[int],
+    *,
+    include_non_relic_opt: bool = False,
+    character: str = "SILENT",
+    deck_count: int = 12,
+) -> Frame:
+    fb = FrameBuilder(MsgType.OBS)
+    fb.episode_id = 1
+    fb.step_id = 7
+    fb.glob[G.KIND] = int(Kind.EVENT)
+    fb.glob[G.N_SEATS] = 1
+    fb.glob[G.ACTING_SEAT] = 0
+    fb.glob[G.ASCENSION] = 10
+    fb.glob[G.TOTAL_FLOOR] = 10
+    fb.glob[G.IN_COMBAT] = 0
+    fb.add(Table.SEATS, seat=0, character_id=vocab.id("character", character), hp=60, max_hp=70, alive=1,
+           deck_count=deck_count, private_visible=1)
+    for idx, rid in enumerate(rids):
+        rrow = fb.add(Table.RELICS, seat=0, zone=int(Zone.OFFER), pos=idx, relic_id=rid)
+        orow = fb.add(Table.OPTIONS, kind=int(OptionKind.EVENT_OPTION), seat=0, pos=idx,
+                      key_id=0, ref_table=int(Table.RELICS), ref_row=rrow)
+        fb.add(Table.ACTIONS, verb=int(Verb.CHOOSE_OPTION), seat=0, src_table=int(Table.OPTIONS), src_row=orow)
+    if include_non_relic_opt:
+        orow = fb.add(Table.OPTIONS, kind=int(OptionKind.EVENT_OPTION), seat=0, pos=len(rids),
+                      key_id=0, ref_table=-1, ref_row=-1)
+        fb.add(Table.ACTIONS, verb=int(Verb.CHOOSE_OPTION), seat=0, src_table=int(Table.OPTIONS), src_row=orow)
+    return parse_frame(fb.build(hashes=False))
+
+
+def _relic_action_row(frame: Frame, target_rid: int) -> int:
+    acts, opts, rels = frame.actions, frame.table(Table.OPTIONS), frame.table(Table.RELICS)
+    for r in range(frame.n_actions):
+        if int(acts[r, ActionCol.VERB]) == int(Verb.CHOOSE_OPTION) and int(acts[r, ActionCol.SRC_TABLE]) == int(Table.OPTIONS):
+            orow = int(acts[r, ActionCol.SRC_ROW])
+            if int(opts[orow, OptionCol.REF_TABLE]) == int(Table.RELICS):
+                rrow = int(opts[orow, OptionCol.REF_ROW])
+                if int(rels[rrow, RelicCol.RELIC_ID]) == target_rid:
+                    return r
+    raise AssertionError(f"relic id {target_rid} not found in actions")
+
+
+def test_plan_relic_validation_and_advisor_and_steer(synth_vc: tuple[Vocab, Catalog]) -> None:
+    vocab, catalog = synth_vc
+    from spire.mechanics import draftable_card_pools
+    ch_id = vocab.id("character", "SILENT")
+    pool = [int(x) for x in draftable_card_pools(vocab, catalog)[ch_id].tolist()]
+    ce = vocab["card"].entries
+    re_entries = vocab["relic"].entries
+    real_rids = [i for i in range(2, len(re_entries)) if re_entries[i] not in ("<PAD>", "<UNK>")]
+    assert len(real_rids) >= 4
+    pref_r, avoid_r, neut_r, neut_r2 = real_rids[0], real_rids[1], real_rids[2], real_rids[3]
+
+    base = {
+        "character": "SILENT",
+        "plans": [
+            {
+                "id": 1,
+                "name": "rel_plan",
+                "weight": 1.0,
+                "mechanic_groups": [],
+                "include_cards": [ce[c] for c in pool[:4]],
+                "include_relics": [re_entries[pref_r]],
+                "avoid_relics": [re_entries[avoid_r]],
+            },
+            {
+                "id": 2,
+                "name": "plain_plan",
+                "weight": 1.0,
+                "mechanic_groups": [],
+                "include_cards": [ce[c] for c in pool[4:8]],
+            },
+        ],
+    }
+    lib = PlanLibrary.from_dict(base, vocab, catalog)
+    assert lib.plans[0].relic_ids == frozenset((pref_r,))
+    assert lib.plans[0].avoid_relic_ids == frozenset((avoid_r,))
+    assert lib.plans[1].relic_ids == frozenset()
+    assert lib.plans[1].avoid_relic_ids == frozenset()
+
+    # Unknown relic rejected
+    bad_rel = copy.deepcopy(base)
+    bad_rel["plans"][0]["include_relics"] = ["NOT_A_REAL_RELIC"]
+    with pytest.raises(ValueError, match="unknown relic"):
+        PlanLibrary.from_dict(bad_rel, vocab, catalog)
+
+    # Overlap rejected
+    ov_rel = copy.deepcopy(base)
+    ov_rel["plans"][0]["avoid_relics"] = [re_entries[pref_r]]
+    with pytest.raises(ValueError, match="both include_relics and avoid_relics"):
+        PlanLibrary.from_dict(ov_rel, vocab, catalog)
+
+    adv_shop = PlanAdvisor(lib, vocab, teach_shop=True, deck_cap=20)
+    adv_noshop = PlanAdvisor(lib, vocab, teach_shop=False, deck_cap=20)
+    off_card = pool[8]
+
+    # SHOP: preferred relic +1, avoided relic -1, neutral relic 0, PROCEED -1
+    f_shop = _mk_shop_with_relics(vocab, [off_card], [pref_r, avoid_r, neut_r], deck_count=15)
+    r_pref = _relic_action_row(f_shop, pref_r)
+    r_avoid = _relic_action_row(f_shop, avoid_r)
+    r_neut = _relic_action_row(f_shop, neut_r)
+    r_proc = next(r for r in range(f_shop.n_actions) if int(f_shop.actions[r, ActionCol.VERB]) == int(Verb.PROCEED))
+    assert adv_noshop.judge(f_shop, (), r_pref, 1) == 0
+    assert adv_shop.judge(f_shop, (), r_pref, 1) == 1
+    assert adv_shop.judge(f_shop, (), r_avoid, 1) == -1
+    assert adv_shop.judge(f_shop, (), r_neut, 1) == 0
+    assert adv_shop.judge(f_shop, (), r_proc, 1) == -1
+
+    # SHOP with deck_cap reached still rewards preferred relic
+    f_shop_cap = _mk_shop_with_relics(vocab, [off_card], [pref_r, avoid_r], deck_count=25)
+    assert adv_shop.judge(f_shop_cap, (), _relic_action_row(f_shop_cap, pref_r), 1) == 1
+    assert adv_shop.judge(f_shop_cap, (), _relic_action_row(f_shop_cap, avoid_r), 1) == -1
+
+    # TREASURE: preferred vs neutral/avoid, and avoid vs neutral
+    f_tr_pref = _mk_treasure(vocab, [pref_r, avoid_r, neut_r], deck_count=30)
+    assert adv_noshop.judge(f_tr_pref, (), _relic_action_row(f_tr_pref, pref_r), 1) == 1
+    assert adv_noshop.judge(f_tr_pref, (), _relic_action_row(f_tr_pref, neut_r), 1) == -1
+    assert adv_noshop.judge(f_tr_pref, (), _relic_action_row(f_tr_pref, avoid_r), 1) == -1
+    assert adv_noshop.judge(f_tr_pref, (), _relic_action_row(f_tr_pref, pref_r), 2) == 0
+
+    f_tr_av = _mk_treasure(vocab, [avoid_r, neut_r], deck_count=30)
+    assert adv_noshop.judge(f_tr_av, (), _relic_action_row(f_tr_av, avoid_r), 1) == -1
+    assert adv_noshop.judge(f_tr_av, (), _relic_action_row(f_tr_av, neut_r), 1) == 1
+
+    # EVENT: Ancient 3-way relic pick and non-relic neutral alternative
+    f_ev_pref = _mk_event_relics(vocab, [pref_r, neut_r, neut_r2], include_non_relic_opt=False)
+    assert adv_noshop.judge(f_ev_pref, (), _relic_action_row(f_ev_pref, pref_r), 1) == 1
+    assert adv_noshop.judge(f_ev_pref, (), _relic_action_row(f_ev_pref, neut_r), 1) == -1
+
+    f_ev_av = _mk_event_relics(vocab, [avoid_r], include_non_relic_opt=True)
+    r_ev_av = _relic_action_row(f_ev_av, avoid_r)
+    r_ev_other = next(r for r in range(f_ev_av.n_actions) if r != r_ev_av)
+    assert adv_noshop.judge(f_ev_av, (), r_ev_av, 1) == -1
+    assert adv_noshop.judge(f_ev_av, (), r_ev_other, 1) == 1
+
+    # prefer_relic_partition & steer on SHOP / TREASURE / EVENT, no-op when plan has no relic_ids
+    rng = np.random.default_rng(7)
+    for frame in (f_shop, f_tr_pref, f_ev_pref):
+        expected_row = _relic_action_row(frame, pref_r)
+        logits = np.zeros(frame.n_actions, dtype=np.float32)
+        logq = logits - np.log(frame.n_actions)
+        part, has_other = adv_shop.prefer_relic_partition(frame, (), 1, legal=np.isfinite(logits))
+        assert part.tolist() == [expected_row] and has_other is True
+        a, lp, t_keep, t_add, p_prob, p_fol = adv_shop.steer(
+            frame, (), logits, logq, expected_row, 1, 0.4, rng
+        )
+        assert t_keep == pytest.approx(0.6)
+        assert p_prob == pytest.approx(1.0 / frame.n_actions)
+        assert p_fol is True
+        # Plain plan (no include_relics) is a no-op
+        part2, has_other2 = adv_shop.prefer_relic_partition(frame, (), 2, legal=np.isfinite(logits))
+        assert len(part2) == 0 and not has_other2
+
+
+def test_live_silent_shiv_v01150_plan_resolution() -> None:
+    d = _live_vocab_dir()
+    if d is None:
+        pytest.skip("live vocab/catalog not present")
+    vocab = Vocab.load(d / "vocab.json")
+    catalog = Catalog.load(d / "catalog.json", vocab)
+    lib = PlanLibrary.load(CONFIGS / "silent_shiv_v01150.json", vocab, catalog)
+    assert lib.k == 2
+    p1, p2 = lib.plans[0], lib.plans[1]
+    assert p1.name == "no_poison" and p1.mode == "ban" and len(p1.card_ids) == 13
+    assert p1.relic_ids == frozenset() and p1.avoid_relic_ids == frozenset()
+    ce = vocab["card"].entries
+    re_entries = vocab["relic"].entries
+    p2_cards = {ce[i] for i in p2.card_ids}
+    p2_relics = {re_entries[i] for i in p2.relic_ids}
+    p2_avoid = {re_entries[i] for i in p2.avoid_relic_ids}
+    assert p2.name == "shiv" and p2.mode == "prefer"
+    assert len(p2.card_ids) == 18
+    assert {"ACCURACY", "INFINITE_BLADES", "FAN_OF_KNIVES", "PHANTOM_BLADES",
+            "AFTERIMAGE", "FINISHER", "STRANGLE", "SERPENT_FORM", "PANACHE"} <= p2_cards
+    assert len(p2.relic_ids) == 11
+    assert {"NINJA_SCROLL", "HELICAL_DART", "KUNAI", "SHURIKEN", "ORNAMENTAL_FAN",
+            "KUSARIGAMA", "NUNCHAKU", "PEN_NIB", "JOSS_PAPER", "IRON_CLUB",
+            "DAUGHTER_OF_THE_WIND"} == p2_relics
+    assert p2_avoid == {"VELVET_CHOKER"}
