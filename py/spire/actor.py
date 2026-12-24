@@ -592,7 +592,8 @@ class TorchPolicy:
                  compile_model: bool = False, frozen: bool = False,
                  combat_temperature: float = 1.0, critic: bool = False, include_pwin: bool = False,
                  potion_exploration: float = 0.0,
-                 potion_exploration_rooms: tuple[str, ...] = DEFAULT_POTION_EXPLORATION_ROOMS) -> None:
+                 potion_exploration_rooms: tuple[str, ...] = DEFAULT_POTION_EXPLORATION_ROOMS,
+                 dtype: torch.dtype = torch.bfloat16) -> None:
         """``critic`` (a critic run's training actor, notes/critic/contract.md 3): every launch takes the frames'
         CRIT rows and runs ``SpireNet.forward_critic``; the readback row is logits | value | vc[3] and
         :class:`PolicyOut` carries ``values_c``. The logits are computed before CRIT is read (FP2)."""
@@ -645,7 +646,8 @@ class TorchPolicy:
         # policy compiles its graphs' entry ``forward_critic`` (torch.compile wraps ``forward`` only; tree p7).
         fwd = torch.compile(net, dynamic=True).eval() if compile_model and not critic else net
         critic_fwd = torch.compile(net.forward_critic, dynamic=True) if compile_model and critic else None
-        self.runner = (GraphRunner(fwd, tokenizer, max_graphs=max_graphs, critic=critic,  # type: ignore[arg-type]
+        self.dtype = dtype
+        self.runner = (GraphRunner(fwd, tokenizer, max_graphs=max_graphs, dtype=dtype, critic=critic,  # type: ignore[arg-type]
                                    critic_forward=critic_fwd, include_pwin=include_pwin)
                        if use_graphs and self.cuda else None)
         self._caps: dict[tuple[int, int], BatchShape] = {}
@@ -829,7 +831,7 @@ class TorchPolicy:
     def _eager(self, batch: Mapping[str, torch.Tensor], crit: np.ndarray | None) -> np.ndarray:
         """The eager forward of a collated batch (no graphs): (n, A + 1) logits | value, or with the critic
         (n, A + 4) logits | value | vc (plus optional trailing pwin_logit column when ``include_pwin=True``)."""
-        with torch.inference_mode(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.cuda):
+        with torch.inference_mode(), torch.autocast(self.device.type, dtype=self.dtype, enabled=self.cuda):
             b = batch_to(batch, self.device)
             o = self.net(b) if crit is None else self.net.forward_critic(b, torch.from_numpy(crit).to(self.device))
             cols = [o["logits"].float(), o["value"].float()[:, None]]

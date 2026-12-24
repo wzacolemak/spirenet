@@ -133,6 +133,7 @@ class PPOConfig:
     kl_lr_target: float | None = None  # damp Adam above this KL; retain the lowest scale through the iteration
     ema_decay: float = 0.998
     bf16: bool = True  # bf16 autocast on CUDA (no GradScaler needed); fp32 on CPU
+    fp16: bool = False  # fp16 autocast + GradScaler on CUDA (for Turing/T4; eager learner path)
     recompute_values: bool = False
     decoupled_clip_anchor: bool = False  # clip around pre-update policy; retain behavior IS denominator
     # advice rules (kind name, option key name, hp_min, bonus[, below]), spire.advice: the policy-loss advantage of an
@@ -274,6 +275,7 @@ class PPOConfig:
             f"fool_mech_lr_mult {self.fool_mech_lr_mult}: must be finite > 0"
         assert math.isfinite(self.crystal_mech_lr_mult) and self.crystal_mech_lr_mult > 0.0, \
             f"crystal_mech_lr_mult {self.crystal_mech_lr_mult}: must be finite > 0"
+        assert not (self.bf16 and self.fp16), "ppo.bf16 and ppo.fp16 are mutually exclusive"
         assert math.isfinite(self.class_deck_mech_lr_mult) and self.class_deck_mech_lr_mult > 0.0, \
             f"class_deck_mech_lr_mult {self.class_deck_mech_lr_mult}: must be finite > 0"
 
@@ -301,6 +303,8 @@ class PPOConfig:
             del d["fool_mech_lr_mult"]
         if self.crystal_mech_lr_mult == 1.0:
             del d["crystal_mech_lr_mult"]
+        if not self.fp16:
+            del d["fp16"]
         if self.class_deck_mech_lr_mult == 1.0:
             del d["class_deck_mech_lr_mult"]
         for k, v in _EXIT_CONFIG_DEFAULTS:
@@ -881,7 +885,10 @@ class Learner:
         for g in self.opt.param_groups:
             if not g.get("critic"):
                 g["lr"] = float(cfg.lr * g.get("lr_mult", 1.0))
-        self.autocast = cuda and cfg.bf16
+        assert not (cfg.fp16 and fast), "ppo.fp16 requires learner.fast=False (eager GradScaler path)"
+        self.autocast = cuda and (cfg.bf16 or cfg.fp16)
+        self.autocast_dtype = torch.float16 if (cuda and cfg.fp16) else torch.bfloat16
+        self.scaler = torch.amp.GradScaler("cuda") if (cuda and cfg.fp16) else None
         self.rng = np.random.default_rng(cfg.seed)
         self.ret_moments = RunningMoments()
         self.version = 0
@@ -1000,7 +1007,7 @@ class Learner:
         """``teacher``: also its logits / value on the same collated batch (``teacher_logits`` / ``teacher_value``);
         ``crit`` (the samples' CRIT rows): ``forward_critic`` instead of ``forward`` (``vc``, ``win_logit_c``)."""
         batch = {k: v.to(self.device, non_blocking=True) for k, v in self.tokenizer.collate(samples).items()}
-        with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.autocast):
+        with torch.autocast(self.device.type, dtype=self.autocast_dtype, enabled=self.autocast):
             out = model(batch) if crit is None else \
                 model.forward_critic(batch, torch.as_tensor(crit, device=self.device))  # type: ignore[operator]
             if teacher is not None:
@@ -2129,6 +2136,7 @@ class Learner:
         self.opt.zero_grad(set_to_none=True)
         kl_sum = torch.zeros((), device=self.device)
         ok = True
+        scaled_any = False
         for micro in self._micro_batches(mb, sizes):
             i = torch.as_tensor(micro, device=self.device)
             out = self._forward(self.model, [samples[k] for k in micro], self.teacher,
@@ -2223,7 +2231,11 @@ class Learner:
             if not torch.isfinite(loss):
                 ok = False
                 break
-            loss.backward()
+            if self.scaler is not None:
+                scaled_any = True
+                self.scaler.scale(loss).backward()
+            else:
+                loss.backward()
             with torch.no_grad():
                 base_logp = legal_uniform_log_probs(logits) if self._exploration is not None else logp_all
                 base_ent = -(torch.where(legal, base_logp.exp(), 0.0) * base_logp).sum(-1)
@@ -2244,6 +2256,8 @@ class Learner:
                 acc.micro += 1
                 acc.samples += len(micro)
         params = [p for g in self.opt.param_groups if not g.get("critic") for p in g["params"]]
+        if scaled_any and self.scaler is not None:
+            self.scaler.unscale_(self.opt)
         if ok:
             gn = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
             ok = bool(torch.isfinite(gn))
@@ -2255,9 +2269,15 @@ class Learner:
                 acc.critic_gn += gn_c.reshape(()) if ok else 0.0
         if ok:
             self._minibatch_lr(kl_sum / den["pol"], acc)
-            self.opt.step()
+            if self.scaler is not None:
+                self.scaler.step(self.opt)
+                self.scaler.update()
+            else:
+                self.opt.step()
             self._ema_step()
         else:
+            if scaled_any and self.scaler is not None:
+                self.scaler.update()
             self.opt.zero_grad(set_to_none=True)
             acc.skipped += 1
         acc.minibatches += 1

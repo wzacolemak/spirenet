@@ -575,16 +575,19 @@ public static class PublicInputsV2Tests
                         // RuinedHelmet: gain 1 Strength
                         PowerCmd.Apply<StrengthPower>(new MegaCrit.Sts2.Core.GameActions.Multiplayer.ThrowingPlayerChoiceContext(),
                             ctx.LocalPlayer.Creature, 1m, ctx.LocalPlayer.Creature, null).GetAwaiter().GetResult();
-                        // Permafrost: mark activated (or play a Power) & ConductorsBaton: mark triggered
+                        // Permafrost: mark activated (or play a Power) & ConductorsBaton: mark triggered (v0.114.0 only)
                         ctx.LocalPlayer.Relics.OfType<Permafrost>().First()._activatedThisCombat = true;
-                        ctx.LocalPlayer.Relics.OfType<ConductorsBaton>().First()._triggeredThisTurn = true;
+                        var baton = ctx.LocalPlayer.Relics.OfType<ConductorsBaton>().First();
+                        var batonField = typeof(ConductorsBaton).GetField("_triggeredThisTurn", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+                        batonField?.SetValue(baton, true);
 
                         EncodedPair epAfter = EncodePair(l, ctx, d, Flags6939);
                         CheckClean(epAfter, "relics-after");
                         foreach (string re in combatRelics)
                         {
-                            bool okR = CheckRelicPair(epAfter, re, false, $"after-{re}");
-                            relicFacts.Add(new { relic = re, before = true, after = false, ok = okR });
+                            bool expectAfter = re == "CONDUCTORS_BATON" && batonField == null;
+                            bool okR = CheckRelicPair(epAfter, re, expectAfter, $"after-{re}");
+                            relicFacts.Add(new { relic = re, before = true, after = expectAfter, ok = okR });
                         }
                         CheckRelicPair(epAfter, "THROWING_AXE", false, "after-THROWING_AXE");
                         done = true;

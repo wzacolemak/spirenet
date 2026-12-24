@@ -159,6 +159,30 @@ class ModelSection:
     fool_mech: bool = False  # zero-init pure-Python Fool mechanism completion module (False = off)
     crystal_mech: bool = False  # zero-init pure-Python Crystal Sphere geometric mechanism module (False = off)
     class_deck_mech: bool = False  # zero-init pure-Python Class & Deck mechanism module (False = off)
+    combat_tactical_v2: bool = False
+    pile_forecast_v1: bool = False
+    pile_forecast_v2: bool = False
+    calc5_inputs: bool = False
+    calc6_inputs: bool = False
+    calc6r6_inputs_v1: bool = False
+    macro_obs_v1: bool = False
+    macro_pubrun_fix_v1: bool = False
+    crystal_mech_v2: bool = False
+    orb_control_v1: bool = False
+    fool_control_v1: bool = False
+    defect_detail_v1: bool = False
+    ironclad_control_v1: bool = False
+    ironclad_control_v2: bool = False
+    silent_control_v1: bool = False
+    silent_control_v2: bool = False
+    silent_shiv_v1: bool = False
+    regent_control_v1: bool = False
+    regent_control_v2: bool = False
+    necro_control_v1: bool = False
+    necro_control_v2: bool = False
+    draw_top_select_v1: bool = False
+    dominated_and_power_first_v1: bool = False
+    enchant_select_v1: bool = False
 
     def config(self) -> ModelConfig:
         config = self.override if self.override is not None else PRESETS[self.preset]
@@ -172,6 +196,16 @@ class ModelSection:
         config = dataclasses.replace(config, fool_mech=True) if self.fool_mech else config
         config = dataclasses.replace(config, crystal_mech=True) if self.crystal_mech else config
         config = dataclasses.replace(config, class_deck_mech=True) if self.class_deck_mech else config
+        for _k in (
+            "combat_tactical_v2", "pile_forecast_v1", "pile_forecast_v2", "calc5_inputs", "calc6_inputs",
+            "calc6r6_inputs_v1", "macro_obs_v1", "macro_pubrun_fix_v1", "crystal_mech_v2", "orb_control_v1",
+            "fool_control_v1", "defect_detail_v1", "ironclad_control_v1", "ironclad_control_v2",
+            "silent_control_v1", "silent_control_v2", "silent_shiv_v1", "regent_control_v1",
+            "regent_control_v2", "necro_control_v1", "necro_control_v2", "draw_top_select_v1",
+            "dominated_and_power_first_v1", "enchant_select_v1",
+        ):
+            if getattr(self, _k):
+                config = dataclasses.replace(config, **{_k: True})
         assert self.critic is None or config.critic is None, "model.critic and model.override.critic: set one"
         config = dataclasses.replace(config, critic=self.critic) if self.critic is not None else config
         if self.value_bins != 0:
@@ -1213,7 +1247,8 @@ def acting_policy(cfg: TrainConfig, tok: Tokenizer, catalog: Catalog | None, dev
                        exclude_discard_potion_uniform=cfg.ppo.exclude_discard_potion_uniform, compile_model=a.compile,
                        frozen=frozen, combat_temperature=cfg.ppo.combat_temperature,
                        critic=cfg.ppo.critic is not None, potion_exploration=cfg.ppo.potion_exploration,
-                       potion_exploration_rooms=cfg.ppo.potion_exploration_rooms)
+                       potion_exploration_rooms=cfg.ppo.potion_exploration_rooms,
+                       dtype=torch.float16 if cfg.ppo.fp16 else torch.bfloat16)
 
 
 def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tuple[RingSpec, Conn] | SegmentRing,
