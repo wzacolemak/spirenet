@@ -1,0 +1,15 @@
+# SpireHost 2P async random-race on Colab Linux x64 (clean cgroup 0::/)
+# "{repo}" = /content/spirenet-2p
+command = ["/content/.dotnet/dotnet", "{repo}/host/out/bin/SpireHost/release/SpireHost.dll", "--serve"]
+vocab = "{repo}/host/vocab/vocab.json"
+catalog = "{repo}/host/vocab/catalog.json"
+
+[env]
+DOTNET_ROOT = "/content/.dotnet"
+SPIREHOST_GAME_DIR = "{repo}/host/game"
+SPIREHOST_CALC_SHIV_BUFF = "1"
+LC_ALL = "C.UTF-8"
+DOTNET_TC_QuickJit = "0"
+DOTNET_GCConserveMemory = "9"
+DOTNET_EnableDiagnostics = "0"
+DOTNET_PROCESSOR_COUNT = "2"
