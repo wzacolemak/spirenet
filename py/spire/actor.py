@@ -124,6 +124,7 @@ from .critic import crit_width, empty_crit, side_batch, truncated
 from .learner import FileWeightSource, WeightSource
 from .metrics import LONG_EPISODE_DECISIONS, ActionStats, EpisodeRecord, StageClock, canonical_lineup, percentiles
 from .model import GraphRunner, PinnedState, SpireNet, import_weights, packed_layout, packed_views
+from .partner_pool import ASK_EVERY_SEAT_BIT, PartnerConfig, PartnerPool, make_partner_cycle_ban
 from .pipes import PipeMux, PosixPipeMux
 from .proto import Frame, ProtocolError, ResetCmd, parse_frame
 from .rewards import Facts, frame_facts
@@ -145,6 +146,7 @@ from .schema import (
     Table,
     TerminalReason,
     Verb,
+    ViewMode,
     Zone,
 )
 from .tokenize import CYCLE_BAN_SLOTS, BatchShape, EncodedBatch, Ent, Sample, Tokenizer, batch_to
@@ -1096,6 +1098,9 @@ class _Env:
     hc_paused_by: int = -1  # on root env: slot index of active hard_fork child replacing it (-1 = none)
     hc_slot: "_HcSlot | None" = None  # non-None iff this env is an active hard-case fork child slot
     _hc_wake_owner: int = -1  # owner root env index to wake in _start_episode after reaping a hard_fork child
+    main_seat: int = -1  # -1 for 1P/shared-weight mode; 0..n-1 for frozen-partner multi-seat mode
+    seat_chars: tuple[str, ...] = ()
+    partner_cycles: dict[int, CycleBan] = field(default_factory=dict)
 
     def observe_seats(self, frame: Frame) -> None:
         """Keep exact public seat rows and count observable deaths, including repeated deaths after revive.
@@ -1399,6 +1404,8 @@ class Actor:
                  hard_case: HardCaseConfig | None = None, hard_case_seed: int | Sequence[int] = 0,
                  hard_case_exclude: frozenset[str] | None = None,
                  random_ban: RandomBanConfig | None = None, random_ban_seed: int | Sequence[int] = 0,
+                 partner_cfg: PartnerConfig | None = None, partner_pool: PartnerPool | None = None,
+                 partner_seed: int | Sequence[int] = 0,
                  _hc_pool_factory: Callable[..., Any] | None = None) -> None:
         """``throttle``: back-pressure predicate (e.g. the learner's segment backlog is above its high-water
         mark); while it returns True no new inference batch is launched - in-flight batches finish, frames keep
@@ -1460,6 +1467,14 @@ class Actor:
         self.random_ban_input: bool = bool(
             getattr(getattr(getattr(policy, "net", None), "config", None), "random_ban_input", False)
         )
+        partner_on = partner_cfg is not None and partner_cfg.on
+        assert partner_on == (partner_pool is not None), \
+            "partner_cfg (on) and partner_pool must both be provided or both omitted"
+        self.partner_cfg: PartnerConfig | None = partner_cfg if partner_on else None
+        self.partner_pool: PartnerPool | None = partner_pool if partner_on else None
+        self._partner_rng: np.random.Generator = np.random.default_rng(partner_seed)
+        self.partner_decisions: int = 0
+        self.partner_main_seats: Counter[int] = Counter()
         assert not (taste is not None and self._plan_commit), "taste and plans.commit_eps are mutually exclusive"
         assert store is None or store.advice == (self.advisor is not None and bool(self.advisor.rules)), \
             "advice rules iff the store records advice"
@@ -1784,6 +1799,8 @@ class Actor:
                 return
             if self.plans is not None:
                 self._maybe_trigger_plan_pivot(env, f)
+            if self._maybe_step_partner(env, f):
+                return
             self.ready.append(env)
             if host.pending == _PENDING_NONE:
                 self._busy.discard(env.idx)
@@ -1850,7 +1867,41 @@ class Actor:
             self.gym.explorer.observe(env.env_id, f)
         if self.plans is not None:
             self._maybe_trigger_plan_pivot(env, f)
+        if self._maybe_step_partner(env, f):
+            return
         self.ready.append(env)
+
+    def _maybe_step_partner(self, env: _Env, f: Frame) -> bool:
+        """If ``f`` belongs to a frozen partner seat, act locally and bypass RolloutStore."""
+        if self.partner_pool is None or self.partner_cfg is None or env.main_seat < 0:
+            return False
+        acting = int(f.gvals[G.ACTING_SEAT])
+        if acting == env.main_seat:
+            return False
+        assert 0 <= acting < len(env.seat_chars), f"partner acting_seat {acting} out of bounds for {env.seat_chars}"
+        cb = env.partner_cycles.get(acting)
+        assert cb is not None, f"missing partner CycleBan for seat {acting}"
+        action = self.partner_pool.act(
+            env.seat_chars[acting],
+            f,
+            cycle_ban=cb,
+            rng=self._partner_rng,
+            temperature=self.partner_cfg.temperature,
+        )
+        env.frame = None
+        try:
+            env.host.send_step(action)
+        except HostUnrecoverable as e:
+            self._retire(env, e)
+            return True
+        except HostError as e:
+            self._fail_episode(env, "lost", e)
+            return True
+        env.t_sent = time.perf_counter_ns()
+        env.deadline = _deadline(env.host)
+        self._busy.add(env.idx)
+        self.partner_decisions += 1
+        return True
 
     def _pile_cap(self, env: _Env, f: Frame) -> bool:
         """End the episode at decision frame ``f`` if a seat's combat piles exceed ``cfg.pile_cap``; True if it did.
@@ -2520,6 +2571,10 @@ class Actor:
                 env.history.clear()
             if env.cycle is not None:
                 env.cycle.clear()
+            env.main_seat = -1
+            env.seat_chars = ()
+            for cb in env.partner_cycles.values():
+                cb.clear()
             env.version_first = -1
             env.act1 = -1
             env.last_facts = env.last_frame = env.last_combat = env.terminal = None
@@ -2555,16 +2610,58 @@ class Actor:
                         env.plan_pivot_floor = int(rng.integers(self.plans.pivot_floor_min,
                                                                 self.plans.pivot_floor_max + 1))
                         env.plan_pivot_target = self.plan_lib.sample_plan(rng, exclude=pid)
+            actual_chars = job.characters
+            if (self.partner_cfg is not None and self.partner_pool is not None
+                    and len(job.characters) > 1):
+                names = [self.vocab["character"].entries[int(c)] for c in job.characters]
+                perm = list(range(len(names)))
+                if self.partner_cfg.randomize_seats:
+                    self._partner_rng.shuffle(perm)
+                actual_chars = tuple(job.characters[i] for i in perm)
+                seat_names = tuple(names[i] for i in perm)
+                target = self.partner_cfg.main_character.upper()
+                candidates = [s for s, nm in enumerate(seat_names) if nm.upper() == target]
+                assert candidates, f"main_character {target!r} not in lineup {seat_names}"
+                env.main_seat = int(candidates[int(self._partner_rng.integers(len(candidates)))])
+                env.seat_chars = seat_names
+                self.partner_main_seats[env.main_seat] += 1
+                rem_path = self.tok.config.removal_ratings if self.tok.config.removal_rule else None
+                for s in range(len(seat_names)):
+                    if s != env.main_seat and s not in env.partner_cycles:
+                        env.partner_cycles[s] = make_partner_cycle_ban(self.vocab, rem_path)
+                max_dec = self.cfg.max_episode_decisions * len(actual_chars) if self.cfg.max_episode_decisions else 0
+                if self.partner_cfg.seat_view:
+                    reset_cmd = ResetCmd(
+                        actual_chars,
+                        job.ascension,
+                        None if job.seed is None else seed_to_wire(job.seed),
+                        ViewMode.SEAT,
+                        0,
+                        self.cfg.reset_flags | ASK_EVERY_SEAT_BIT,
+                        max_dec,
+                    )
+                else:
+                    reset_cmd = ResetCmd(
+                        actual_chars,
+                        job.ascension,
+                        None if job.seed is None else seed_to_wire(job.seed),
+                        ViewMode.TEAM,
+                        -1,
+                        self.cfg.reset_flags | ASK_EVERY_SEAT_BIT,
+                        max_dec,
+                    )
+            else:
+                reset_cmd = job.reset_cmd(self.cfg.reset_flags, self.cfg.max_episode_decisions)
             if self.store is not None:
-                self.store.begin_episode(env.env_id, job.characters, job.ascension,
+                self.store.begin_episode(env.env_id, actual_chars, job.ascension,
                                          -1 if job.seed is None else seed_to_wire(job.seed), scout=env.scout)
             if self.taste is not None and not env.scout:
-                self.taste.begin(env.env_id, job.characters)
+                self.taste.begin(env.env_id, actual_chars)
             if self.gym is not None and self.gym.explorer is not None and env.scout:
-                self.gym.explorer.begin(env.env_id, job.characters)
+                self.gym.explorer.begin(env.env_id, actual_chars)
             self.counters.episodes_started += 1
             try:
-                env.host.send_reset(job.reset_cmd(self.cfg.reset_flags, self.cfg.max_episode_decisions))
+                env.host.send_reset(reset_cmd)
             except HostUnrecoverable as e:
                 self._retire(env, e)
                 return
@@ -4118,6 +4215,9 @@ class Actor:
             self._potion_explore_uses = 0
         if self.random_ban_stats is not None:
             rep["random_ban"] = self.random_ban_stats.take()
+        if self.partner_pool is not None:
+            rep["partner_decisions"] = self.partner_decisions
+            rep["partner_main_seats"] = dict(sorted(self.partner_main_seats.items()))
         if self._hc is not None:
             hc = self._hc
             rep["hard_case"] = hc.stats.take(

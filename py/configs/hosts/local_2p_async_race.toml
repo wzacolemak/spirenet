@@ -1,0 +1,17 @@
+# SpireHost 2P async-race (ViewMode=1 per-seat isolation, zero cross-seat leakage)
+# Isolated workspace: "{repo}" = /home/colemak/projects/spire2advisor/spirenet-2p.
+command = ["/home/colemak/.dotnet/dotnet", "{repo}/host/out/bin/SpireHost/release/SpireHost.dll", "--serve"]
+vocab = "{repo}/host/vocab/vocab.json"
+catalog = "{repo}/host/vocab/catalog.json"
+
+[env]
+DOTNET_ROOT = "/home/colemak/.dotnet"
+SPIREHOST_GAME_DIR = "{repo}/host/game"
+SPIREHOST_CALC_SHIV_BUFF = "1"
+LC_ALL = "C.UTF-8"
+DOTNET_TC_QuickJit = "0"
+DOTNET_GCConserveMemory = "9"
+DOTNET_GCHeapHardLimit = "18000000"
+DOTNET_EnableDiagnostics = "0"
+DOTNET_PROCESSOR_COUNT = "2"
+MALLOC_ARENA_MAX = "2"

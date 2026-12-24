@@ -1,0 +1,225 @@
+"""Frozen per-character SpireNet partner pool for decentralized 2P async-race runs.
+
+Loads v0.115.0 migrated checkpoints listed in ``partner_pool_v01150.json``, freezes
+all parameters in eval mode, and serves strictly local per-seat inference with zero
+cross-seat state sharing or communication.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Mapping, Sequence
+
+import numpy as np
+import torch
+
+from .cycle import CycleBan
+from .proto import Frame
+from .removal import load_rule
+from .tokenize import Tokenizer, batch_to
+from .vocab import Vocab
+
+DEFAULT_MANIFEST = Path("/home/colemak/projects/spire2advisor/checkpoints/partner_pool_v01150.json")
+DEFAULT_VOCAB = Path("/home/colemak/projects/spire2advisor/spirenet-2p/host/vocab/vocab.json")
+DEFAULT_CATALOG = Path("/home/colemak/projects/spire2advisor/spirenet-2p/host/vocab/catalog.json")
+DEFAULT_REMOVAL_RATINGS = Path("/home/colemak/projects/spire2advisor/spirenet-2p/py/configs/removal-ratings-v01150.json")
+EXTRA_TOKEN_BUCKETS: tuple[int, ...] = (512, 640, 768)
+ASK_EVERY_SEAT_BIT = 1 << 6  # erratum H5 bit 6: each seat casts its own map/shared-event vote
+
+
+@dataclass(frozen=True)
+class PartnerConfig:
+    """Configuration for frozen per-character teammates in multi-seat async-race training."""
+
+    manifest: str = ""
+    main_character: str = "SILENT"
+    temperature: float = 0.0
+    randomize_seats: bool = True
+    seat_view: bool = True
+    device: str = ""
+    use_bf16: bool = True
+    seed: int = 20261225
+
+    def __post_init__(self) -> None:
+        assert isinstance(self.manifest, str), f"partner.manifest must be str, got {self.manifest!r}"
+        assert isinstance(self.main_character, str) and bool(self.main_character.strip()), \
+            f"partner.main_character must be non-empty str, got {self.main_character!r}"
+        assert math.isfinite(self.temperature) and self.temperature >= 0.0, \
+            f"partner.temperature must be finite >= 0, got {self.temperature!r}"
+        assert isinstance(self.randomize_seats, bool), f"partner.randomize_seats must be bool"
+        assert isinstance(self.seat_view, bool), f"partner.seat_view must be bool"
+        assert isinstance(self.device, str), f"partner.device must be str"
+        assert isinstance(self.use_bf16, bool), f"partner.use_bf16 must be bool"
+        assert isinstance(self.seed, int) and not isinstance(self.seed, bool), f"partner.seed must be int"
+
+    @property
+    def on(self) -> bool:
+        return bool(self.manifest)
+
+
+def make_partner_cycle_ban(vocab: Vocab, removal_ratings: str | Path | None = None) -> CycleBan:
+    """Build a per-seat ``CycleBan`` matching v2.2 checkpoints (free removal mode)."""
+    removal = None
+    if removal_ratings is not None:
+        rp = Path(removal_ratings)
+        if not rp.is_file():
+            alt = DEFAULT_REMOVAL_RATINGS.parent / rp.name
+            if alt.is_file():
+                rp = alt
+        if rp.is_file():
+            removal = load_rule(vocab, rp)
+    return CycleBan(
+        vocab,
+        commit_select=True,
+        removal=removal,
+        mode="free",
+        mask_dominated_potion_discard=True,
+        mask_reward_relic_before_card=True,
+    )
+
+
+def _extend_buckets(tok: Tokenizer, vocab: Vocab, extra: Sequence[int] = EXTRA_TOKEN_BUCKETS) -> Tokenizer:
+    cur = tuple(tok.config.token_buckets)
+    add = tuple(b for b in extra if b > max(cur))
+    if not add:
+        return tok
+    cfg = dataclasses.replace(tok.config, token_buckets=cur + add)
+    return Tokenizer(vocab, cfg)
+
+
+class PartnerPool:
+    """Read-only pool of frozen per-character ``(SpireNet, Tokenizer)`` policies."""
+
+    def __init__(
+        self,
+        manifest_path: str | Path = DEFAULT_MANIFEST,
+        *,
+        characters: Sequence[str] | None = None,
+        device: str = "cpu",
+        use_bf16: bool | None = None,
+        vocab_path: str | Path = DEFAULT_VOCAB,
+        catalog_path: str | Path = DEFAULT_CATALOG,
+    ) -> None:
+        self.manifest_path = Path(manifest_path)
+        self.vocab_path = Path(vocab_path)
+        self.catalog_path = Path(catalog_path)
+        self.device = torch.device(device)
+        self.use_bf16 = (self.device.type == "cuda") if use_bf16 is None else bool(use_bf16)
+        self.vocab = Vocab.load(self.vocab_path)
+
+        raw_manifest: Mapping[str, dict] = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        selected = list(raw_manifest.keys()) if characters is None else [c.upper() for c in characters]
+        missing = [c for c in selected if c not in raw_manifest]
+        if missing:
+            raise ValueError(f"characters not found in {self.manifest_path}: {missing}")
+
+        self.manifest = {c: dict(raw_manifest[c]) for c in selected}
+        flags_set = {int(entry["actor_reset_flags"]) for entry in self.manifest.values()}
+        if len(flags_set) != 1:
+            raise ValueError(f"incompatible actor_reset_flags across partners: {flags_set}")
+        self.reset_flags = next(iter(flags_set))
+
+        from .evalpanel import load_policy_net
+
+        self._models: dict[str, tuple[torch.nn.Module, Tokenizer, int]] = {}
+        for char in selected:
+            entry = self.manifest[char]
+            ckpt_path = Path(entry["path"])
+            net, tok, ver, _ = load_policy_net(
+                ckpt_path,
+                device=str(self.device),
+                weights="ema",
+                vocab_path=self.vocab_path,
+                catalog_path=self.catalog_path,
+            )
+            net.eval()
+            for p in net.parameters():
+                p.requires_grad_(False)
+            tok = _extend_buckets(tok, self.vocab)
+            self._models[char] = (net, tok, ver)
+
+    @property
+    def characters(self) -> tuple[str, ...]:
+        return tuple(self._models.keys())
+
+    def tokenizer(self, char_name: str) -> Tokenizer:
+        return self._models[char_name.upper()][1]
+
+    def version(self, char_name: str) -> int:
+        return self._models[char_name.upper()][2]
+
+    def act(
+        self,
+        char_name: str,
+        frame: Frame,
+        *,
+        cycle_ban: CycleBan | None = None,
+        rng: np.random.Generator | None = None,
+        temperature: float = 0.0,
+    ) -> int:
+        """Select one legal action index for ``char_name`` from its own SEAT-view frame."""
+        key = char_name.upper()
+        if key not in self._models:
+            raise KeyError(f"character {char_name!r} is not loaded in PartnerPool ({self.characters})")
+        n_actions = int(frame.n_actions)
+        if n_actions <= 0:
+            raise ValueError(f"OBS frame has no legal actions (n_actions={n_actions})")
+
+        net, tok, _ = self._models[key]
+        sample = None
+        if cycle_ban is not None:
+            sample = tok.encode(frame)
+            cycle_ban.observe(frame, sample)
+
+        if n_actions == 1:
+            if cycle_ban is not None:
+                cycle_ban.record(frame, 0)
+            return 0
+
+        if sample is None:
+            sample = tok.encode(frame)
+        batch = batch_to(tok.collate((sample,)), self.device, non_blocking=False)
+
+        with torch.inference_mode():
+            if self.device.type == "cuda" and self.use_bf16:
+                with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                    out = net(batch)
+            else:
+                out = net(batch)
+            logits_t = out["logits"][0, :n_actions].float()
+
+        logits = logits_t.cpu().numpy()
+        if not np.all(np.isfinite(logits)):
+            finite = np.isfinite(logits)
+            if not finite.any():
+                raise RuntimeError(f"non-finite logits for all {n_actions} legal actions ({key})")
+            logits = np.where(finite, logits, -1e30)
+
+        if cycle_ban is not None and cycle_ban.active_bans:
+            masked = logits.copy()
+            for b in cycle_ban.active_bans:
+                if 0 <= b < n_actions:
+                    masked[b] = -np.inf
+            if np.any(np.isfinite(masked)):
+                logits = masked
+
+        if temperature <= 0.0:
+            action = int(np.argmax(logits))
+        else:
+            scaled = logits / float(temperature)
+            scaled -= np.max(scaled)
+            probs = np.exp(scaled)
+            total = float(probs.sum())
+            if not np.isfinite(total) or total <= 0.0:
+                action = int(np.argmax(logits))
+            else:
+                probs /= total
+                gen = rng if rng is not None else np.random.default_rng()
+                action = int(gen.choice(n_actions, p=probs))
+
+        if cycle_ban is not None:
+            cycle_ban.record(frame, action)
+        return action

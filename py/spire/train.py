@@ -92,6 +92,7 @@ from .critic import CriticConfig, carries_hidden, training_reset_flags
 from .model import PRESETS, ModelConfig, SpireNet, model_config_dict
 from .pipes import new_mux
 from .plans import PlanLibrary, merge_plan_reports
+from .partner_pool import PartnerConfig, PartnerPool
 from .random_ban import RandomBanConfig, merge_random_ban_reports
 from .replica import normalize_replica_devices
 from .rewards import RewardConfig, RoomIds
@@ -377,6 +378,8 @@ class TrainConfig:
     hard_case: HardCaseConfig = field(default_factory=HardCaseConfig)
     # per-episode random card ban (spire.random_ban): default OFF (omitted from config_dict).
     random_ban: RandomBanConfig = field(default_factory=RandomBanConfig)
+    # frozen per-character teammates for decentralized multi-seat async-race training (default OFF).
+    partner: PartnerConfig = field(default_factory=PartnerConfig)
     # live sampling weights: the supervisor re-reads this JSON file ({"lineups": [[name, w], ...], "ascensions":
     # [[asc, w], ...]}; relative paths are inside the run directory) every sampling_poll_s, validates it, logs the
     # change and publishes it to the actors (sampling.active.json); an invalid file is rejected and logged
@@ -851,6 +854,8 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
             del d["hard_case"]["fork_actor_p_hard"]
     if not cfg.random_ban.on:
         del d["random_ban"]
+    if not cfg.partner.on:
+        del d["partner"]
     if cfg.model.critic is None:  # a run without the critic has the config.json of tree p4
         del d["model"]["critic"]
     if cfg.model.value_bins == 0:
@@ -1408,6 +1413,32 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
                            hc_env_id_base=HC_ENV_ID_BASE + slot * hc_stride if hc_stride else 0)
         assert not critic or acfg.mode == "train", "RESET bit 10 is a training actor's only"
 
+        partner_pool: PartnerPool | None = None
+        if cfg.partner.on:
+            needed_chars = sorted({
+                part.strip().upper()
+                for lineup, w in cfg.episodes.lineups
+                if w > 0
+                for part in lineup.split("+")
+                if part.strip()
+            })
+            p_dev = cfg.partner.device or str(device)
+            if cfg.hosts.real:
+                rspec = real_host_spec(cfg.hosts.real_config or None)
+                vocab_p, cat_p = rspec.vocab, rspec.catalog
+            else:
+                vocab_p, cat_p = cfg.vocab, cfg.catalog
+            partner_pool = PartnerPool(
+                cfg.partner.manifest,
+                characters=needed_chars,
+                device=p_dev,
+                use_bf16=cfg.partner.use_bf16,
+                vocab_path=vocab_p,
+                catalog_path=cat_p,
+            )
+            assert partner_pool.reset_flags == reset_flags, (
+                f"partner_pool reset_flags 0x{partner_pool.reset_flags:X} != host reset_flags 0x{reset_flags:X}"
+            )
         actor = Actor(hosts, policy, tok, sampler, acfg, store=store,
                       on_episode=lambda r: msg_q.put(("episode", slot, r.as_dict())),
                       on_error=lambda d: msg_q.put(("error", slot, d)), on_report=on_report,
@@ -1422,7 +1453,10 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
                       hard_case_seed=(cfg.hard_case.seed, cfg.seed, cfg.run_start, slot, incarnation),
                       hard_case_exclude=excluded_seeds,
                       random_ban=cfg.random_ban if cfg.random_ban.on else None,
-                      random_ban_seed=(cfg.random_ban.seed, cfg.seed, cfg.run_start, slot, incarnation))
+                      random_ban_seed=(cfg.random_ban.seed, cfg.seed, cfg.run_start, slot, incarnation),
+                      partner_cfg=cfg.partner if cfg.partner.on else None,
+                      partner_pool=partner_pool,
+                      partner_seed=(cfg.partner.seed, cfg.seed, cfg.run_start, slot, incarnation))
         t_check = [0.0]
 
         def should_stop() -> bool:
@@ -2253,6 +2287,11 @@ class Aggregator:
             actor_cuda_mem_mb=max((r.get("cuda_mem_mb", 0.0) for r in reps), default=None),
             actor_pids=sorted({r["pid"] for r in reps if r.get("pid")}),
             **({"actor_gc": actor_gc_fields(reps)} if any("gc" in r for r in reps) else {}),
+            **({"partner_decisions": sum(int(r.get("partner_decisions", 0)) for r in _latest_per_slot(reps)),
+                "partner_main_seats": {
+                    str(k): sum(int((r.get("partner_main_seats") or {}).get(k, 0)) for r in _latest_per_slot(reps))
+                    for k in sorted({kk for r in _latest_per_slot(reps) for kk in (r.get("partner_main_seats") or {})})
+                }} if any("partner_decisions" in r for r in reps) else {}),
             counts={k: t[k] for k in (*FAILURES, *self.COUNTERS, "actor_restarts", "actor_lost_episodes")},
             rollout=roll, outcomes=self.outcomes.summary(),
             episode_decisions=t["episode_decisions"], long_episode_decisions=t["long_episode_decisions"],

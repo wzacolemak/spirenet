@@ -120,6 +120,22 @@ public sealed partial class ObsEncoder
                 HostProfile.EncLap(14);
             }
         }
+        else if (Options.ViewMode == 1)
+        {
+            // SEAT-view combat: teammates' private piles are hidden; expose their public DECK (matching STS2 UI)
+            // while preserving the acting seat's own single-player combat card layout.
+            for (int s = 0; s < _nSeats; s++)
+            {
+                if (!Options.SeesPrivate(s))
+                {
+                    EncodeMultiset(players[s].Deck.Cards, Zone.Deck, s);
+                }
+            }
+            if (HostProfile.On)
+            {
+                HostProfile.EncLap(14);
+            }
+        }
         if (kind == DecisionKind.CardSelect && _d?.Context is CardSelectContext sel)
         {
             EncodeChoice(sel);

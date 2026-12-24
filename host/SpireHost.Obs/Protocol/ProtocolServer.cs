@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using SpireHost.Driver;
 using SpireHost.Engine;
 using SpireHost.Obs.Encoding;
@@ -184,6 +185,19 @@ public sealed class ProtocolServer : IPolicy, IEpisodeObserver
     private bool _terminalEncoded;
     private RunContext? _ctx;
     private int _nSeats = 1;
+    private ulong _raceRng;
+    private readonly Decision _seatDecision = new Decision();
+    private readonly List<int> _seatActionMap = new List<int>(64);
+
+    private ulong NextRaceUlong()
+    {
+        ulong x = _raceRng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        _raceRng = x;
+        return x * 2685821657736338717UL;
+    }
 
     public long Episodes, Decisions, Errors, Abandoned, Wins, Losses, Aborts, Truncations, DebugResetsRefused, DebugEpisodes;
 
@@ -311,6 +325,11 @@ public sealed class ProtocolServer : IPolicy, IEpisodeObserver
         _abandoned = false;
         _terminalEncoded = false;
         _nSeats = reset.NSeats;
+        _raceRng = reset.Seed ^ ((ulong)_episodeId * 0x9E3779B97F4A7C15UL) ^ 0xD1B54A32D192ED03UL;
+        if (_raceRng == 0)
+        {
+            _raceRng = 0x243F6A8885A308D3UL;
+        }
         _enc.Options = EncoderOptions.FromResetFlags(reset.Flags, reset.ViewMode, reset.ViewSeat);
         int forcedHp = reset.DebugWord != 0 ? reset.DebugWord : _opt.DebugForcedHp; // both only reachable with AllowDebugOptions
         if (forcedHp != 0)
@@ -377,10 +396,10 @@ public sealed class ProtocolServer : IPolicy, IEpisodeObserver
             why = "RESET flags 0x" + c.Flags.ToString("X") + ": CALC (bit 9) needs TARGET_PREVIEWS (bit 4)";
             return false;
         }
-        if (c.NSeats > 1 && c.ViewMode != 0)
+        if (c.NSeats > 1 && c.ViewMode != 0 && c.ViewMode != 1)
         {
-            // Phase H5: 2-4 seats are served to ONE controller in TEAM view. The SEAT view (one stream per seat) is not built.
-            why = "n_seats=" + c.NSeats + " with view_mode=" + c.ViewMode + " (multi-seat runs are served in TEAM view only)";
+            // ViewMode 0 = TEAM view; ViewMode 1 = per-seat async-race view (zero cross-seat leakage).
+            why = "n_seats=" + c.NSeats + " with view_mode=" + c.ViewMode + " (multi-seat supports view_mode 0 TEAM or 1 SEAT async-race)";
             return false;
         }
         string[] chars = new string[c.NSeats];
@@ -433,11 +452,65 @@ public sealed class ProtocolServer : IPolicy, IEpisodeObserver
             HostProfile.FrameStart(kind);
             encodeStart = HostProfile.LastCpu;
         }
+        Decision activeDecision = decision;
+        bool useSeatView = _enc.Options.ViewMode == 1 && _nSeats > 1;
+        if (useSeatView)
+        {
+            int chosenSeat = decision.ActingSeat;
+            if (chosenSeat < 0)
+            {
+                Span<int> active = stackalloc int[4];
+                int nActive = 0;
+                for (int i = 0; i < decision.Actions.Count; i++)
+                {
+                    int seat = decision.Actions[i].Seat;
+                    bool seen = false;
+                    for (int k = 0; k < nActive; k++)
+                    {
+                        if (active[k] == seat)
+                        {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen && nActive < active.Length)
+                    {
+                        active[nActive++] = seat;
+                    }
+                }
+                if (nActive == 0)
+                {
+                    throw new InvalidOperationException("multi-seat SEAT view decision has no legal actions");
+                }
+                chosenSeat = active[(int)(NextRaceUlong() % (ulong)nActive)];
+            }
+            _seatDecision.Reset(decision.Kind, decision.Source, chosenSeat, decision.SubKind, decision.Context);
+            _seatDecision.Nested = decision.Nested;
+            _seatDecision.Sequence = decision.Sequence;
+            _seatDecision.Episode = decision.Episode;
+            _seatActionMap.Clear();
+            for (int i = 0; i < decision.Actions.Count; i++)
+            {
+                LegalAction a = decision.Actions[i];
+                if (a.Seat == chosenSeat)
+                {
+                    _seatDecision.Add(in a);
+                    _seatActionMap.Add(i);
+                }
+            }
+            if (_seatActionMap.Count == 0)
+            {
+                throw new InvalidOperationException($"multi-seat SEAT view decision has no legal actions for seat {chosenSeat}");
+            }
+            _seatDecision.SealForTest(allowAbandon: true);
+            _enc.Options.ViewSeat = chosenSeat;
+            activeDecision = _seatDecision;
+        }
         ulong sig0 = s_exactCheck ? SpireHost.Obs.Tests.DeepSignature.Compute(ctx.Run) : 0;
-        _enc.EncodeDecision(decision, _episodeId, _stepId, autoSteps);
+        _enc.EncodeDecision(activeDecision, _episodeId, _stepId, autoSteps);
         if (s_exactCheck)
         {
-            ExactCheck(decision, autoSteps, sig0);
+            ExactCheck(activeDecision, autoSteps, sig0);
         }
         Decisions++;
         if (HostProfile.On)
@@ -445,13 +518,13 @@ public sealed class ProtocolServer : IPolicy, IEpisodeObserver
             HostProfile.Enter(HostProfile.Write);
             HostProfile.FrameEncoded(kind, encodeStart);
         }
-        Extension?.BeforeObs(this, decision);
+        Extension?.BeforeObs(this, activeDecision);
         Send(_enc.Payload);
         if (HostProfile.On)
         {
             HostProfile.Enter(HostProfile.ReadWait);
         }
-        int n = decision.Actions.Count;
+        int n = activeDecision.Actions.Count;
         while (true)
         {
             ReadOnlyMemory<byte>? msg;
@@ -494,7 +567,7 @@ public sealed class ProtocolServer : IPolicy, IEpisodeObserver
                         HostProfile.Enter(prof);
                         HostProfile.Answered(kind);
                     }
-                    return cmd.ActionIndex;
+                    return useSeatView ? _seatActionMap[cmd.ActionIndex] : cmd.ActionIndex;
                 case CmdType.Reset when Extension != null && Extension.RefusesReset:
                     Resend(ErrorCode.BadMessage);
                     continue;
@@ -633,6 +706,10 @@ public sealed class ProtocolServer : IPolicy, IEpisodeObserver
         }
         try
         {
+            if (_enc.Options.ViewMode == 1 && _nSeats > 1)
+            {
+                _enc.Options.ViewSeat = -1;
+            }
             _enc.EncodeTerminal(ctx, _episodeId, (int)ctx.Counters.PolicyDecisions, (int)(auto - _lastAuto));
             _terminalEncoded = true;
         }
@@ -660,6 +737,10 @@ public sealed class ProtocolServer : IPolicy, IEpisodeObserver
         if (!_terminalEncoded)
         {
             long auto = result.Counters.AutoSingleTotal + result.Counters.AutoGold;
+            if (_enc.Options.ViewMode == 1 && _nSeats > 1)
+            {
+                _enc.Options.ViewSeat = -1;
+            }
             _enc.EncodeBareTerminal(_episodeId, steps, (int)(auto - _lastAuto), _nSeats);
         }
         (int res, int reason) = Outcome(result);

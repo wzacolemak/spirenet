@@ -1819,6 +1819,10 @@ public sealed partial class ObsEncoder
             {
                 continue;
             }
+            if (!Options.SeesPrivate(seat))
+            {
+                continue;
+            }
             Player player = _run.Players[seat];
             PlayerCombatState? pcs = player.PlayerCombatState;
             IReadOnlyList<PotionModel?> pSlots = player.PotionSlots;
