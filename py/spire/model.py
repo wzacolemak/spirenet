@@ -77,6 +77,7 @@ from .rules import removal_terms
 from .silent_control_v1 import SilentControlV1Module
 from .silent_control_v2 import SilentControlV2Module
 from .silent_shiv_v1 import SilentShivControlV1Module
+from .synergy_draft_v1 import SynergyDraftV1Module
 from .structured_obs import StructuredObsModule
 from .tactical_mech import MAP_DP_STEPS as _TACTICAL_MAP_DP_STEPS, TacticalMech, _tactical_map_dp_step
 from .vocab import Catalog
@@ -347,6 +348,8 @@ def fill_skipped_zero_grads(model: nn.Module) -> None:
         skipped.extend(net.silent_control_v2.parameters())
     if net.silent_shiv_v1 is not None:
         skipped.extend(net.silent_shiv_v1.parameters())
+    if net.synergy_draft_v1 is not None:
+        skipped.extend(net.synergy_draft_v1.parameters())
     if net.regent_control_v1 is not None:
         skipped.extend(net.regent_control_v1.parameters())
     if net.regent_control_v2 is not None:
@@ -541,6 +544,8 @@ class ModelConfig:
     """Zero-init pure-Python Silent Control v2 2-branch residual module stacked on Silent Control v1."""
     silent_shiv_v1: bool = False
     """Zero-init pure-Python Silent Shiv Control v1 3-branch tactical & macro residual module."""
+    synergy_draft_v1: bool = False
+    """Zero-init pure-Python Synergy x Relic x Speculative Option Value out-of-combat residual module."""
     regent_control_v1: bool = False
     """Zero-init pure-Python Regent Control v1 3-branch causal tactical module (Stars/Forge/SB/Boss guards)."""
     regent_control_v2: bool = False
@@ -596,6 +601,7 @@ class ModelConfig:
         assert isinstance(self.silent_control_v1, bool), f"silent_control_v1 {self.silent_control_v1!r}: bool"
         assert isinstance(self.silent_control_v2, bool), f"silent_control_v2 {self.silent_control_v2!r}: bool"
         assert isinstance(self.silent_shiv_v1, bool), f"silent_shiv_v1 {self.silent_shiv_v1!r}: bool"
+        assert isinstance(self.synergy_draft_v1, bool), f"synergy_draft_v1 {self.synergy_draft_v1!r}: bool"
         assert isinstance(self.regent_control_v1, bool), f"regent_control_v1 {self.regent_control_v1!r}: bool"
         assert isinstance(self.regent_control_v2, bool), f"regent_control_v2 {self.regent_control_v2!r}: bool"
         assert isinstance(self.necro_control_v1, bool), f"necro_control_v1 {self.necro_control_v1!r}: bool"
@@ -677,6 +683,8 @@ def model_config_dict(config: ModelConfig) -> dict[str, Any]:
         del d["silent_control_v2"]
     if not config.silent_shiv_v1:
         del d["silent_shiv_v1"]
+    if not config.synergy_draft_v1:
+        del d["synergy_draft_v1"]
     if not config.regent_control_v1:
         del d["regent_control_v1"]
     if not config.regent_control_v2:
@@ -968,6 +976,7 @@ class SpireNet(nn.Module):
         self.silent_control_v1: SilentControlV1Module | None = None
         self.silent_control_v2: SilentControlV2Module | None = None
         self.silent_shiv_v1: SilentShivControlV1Module | None = None
+        self.synergy_draft_v1: SynergyDraftV1Module | None = None
         self.regent_control_v1: RegentControlV1Module | None = None
         self.regent_control_v2: RegentControlV2Module | None = None
         self.necro_control_v1: NecroControlV1Module | None = None
@@ -1208,6 +1217,10 @@ class SpireNet(nn.Module):
             with torch.random.fork_rng(devices=[]):
                 self.silent_shiv_v1 = SilentShivControlV1Module(layout, catalog, d)
                 self.silent_shiv_v1.reset_deterministic(config.init_std)
+        if config.synergy_draft_v1:
+            with torch.random.fork_rng(devices=[]):
+                self.synergy_draft_v1 = SynergyDraftV1Module(layout, catalog, d)
+                self.synergy_draft_v1.reset_deterministic(config.init_std)
         if config.regent_control_v1:
             with torch.random.fork_rng(devices=[]):
                 self.regent_control_v1 = RegentControlV1Module(layout, d, catalog, config.init_std)
@@ -1319,6 +1332,8 @@ class SpireNet(nn.Module):
             self.silent_control_v2.reset_deterministic(self.config.init_std)
         if self.silent_shiv_v1 is not None:
             self.silent_shiv_v1.reset_deterministic(self.config.init_std)
+        if self.synergy_draft_v1 is not None:
+            self.synergy_draft_v1.reset_deterministic(self.config.init_std)
         if self.regent_control_v1 is not None:
             self.regent_control_v1.reset_deterministic(self.config.init_std)
         if self.regent_control_v2 is not None:
@@ -1797,6 +1812,11 @@ class SpireNet(nn.Module):
             P_tok = self.silent_shiv_v1.apply_post_kid_tok(
                 P_tok, types, batch["raw"], dest, kid_type_only, kid_raw, R[k0:v0, 0],
                 T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw, tok_owner=R[:BT, 0],
+            )
+        if self.synergy_draft_v1 is not None:
+            P_tok = self.synergy_draft_v1.apply_post_kid_tok(
+                P_tok, types, batch["raw"], dest,
+                T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw,
             )
         if self.regent_control_v1 is not None:
             P_tok = self.regent_control_v1.apply_post_kid_tok(

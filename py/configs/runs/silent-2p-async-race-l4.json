@@ -72,7 +72,8 @@
   "crystal_mech_v2": true,
   "silent_control_v1": true,
   "silent_control_v2": true,
-  "silent_shiv_v1": true
+  "silent_shiv_v1": true,
+  "synergy_draft_v1": true
  },
  "ppo": {
   "epochs": 1,
@@ -226,12 +227,12 @@
    "gamma": 1.0,
    "lam": 0.99,
    "macro_micro": true,
-   "lam_macro": 0.99,
+   "lam_macro": 0.995,
    "lam_micro": 0.99,
    "stitch_segments": true
   },
   "seed": 0,
-  "shaping_end_scale": 0.25,
+  "shaping_end_scale": 0.1,
   "shaping_fade_updates": 1
  },
  "rewards": {
@@ -240,14 +241,14 @@
   "boss": 0.1,
   "win": 1.0,
   "death": -0.1,
-  "hp_coef": 0.1,
+  "hp_coef": 0.03,
   "gamma": 0.9998,
   "kills": "counters",
   "caps_as_failure": true
  },
  "rollout": {
   "segment_len": 256,
-  "max_pending_steps": 1536,
+  "max_pending_steps": 2560,
   "keep_bootstrap_sample": true
  },
  "episodes": {

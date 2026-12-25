@@ -83,10 +83,12 @@ def main() -> int:
     ap.add_argument("--vocab", default=None, help="Override target vocab.json (default: from run config)")
     ap.add_argument("--catalog", default=None, help="Override target catalog.json (default: from run config)")
     ap.add_argument("--skip-verify", action="store_true", help="Skip CPU Learner.load self-verification")
+    ap.add_argument("--preserve-counters", action="store_true", help="Preserve counters/ret_moments/model/ema from full checkpoint during in-place module upgrade")
     args = ap.parse_args()
 
     ck = torch.load(Path(args.inp), map_location="cpu", weights_only=True)
     ema_in: dict[str, torch.Tensor] = dict(ck["ema"])
+    model_in: dict[str, torch.Tensor] = dict(ck["model"]) if (args.preserve_counters and "model" in ck) else ema_in
     extra_in: dict[str, Any] = dict(ck.get("extra") or {})
 
     cfg = load_config(args.run_config)
@@ -104,28 +106,37 @@ def main() -> int:
     target_sd = net.state_dict()
 
     ext_notes = _extend_plan_rows(ema_in, target_sd)
-    merged: dict[str, torch.Tensor] = {}
+    if model_in is not ema_in:
+        _extend_plan_rows(model_in, target_sd)
+
+    allowed_new_prefixes = ("silent_shiv_v1.", "synergy_draft_v1.")
+    merged_model: dict[str, torch.Tensor] = {}
+    merged_ema: dict[str, torch.Tensor] = {}
     missing: list[str] = []
     mismatched: list[tuple[str, tuple[int, ...], tuple[int, ...]]] = []
     for k, dst in target_sd.items():
         if k in ema_in:
-            src = ema_in[k]
-            if src.shape != dst.shape:
-                mismatched.append((k, tuple(src.shape), tuple(dst.shape)))
-                merged[k] = dst.clone()
+            src_e = ema_in[k]
+            src_m = model_in.get(k, src_e)
+            if src_e.shape != dst.shape or src_m.shape != dst.shape:
+                mismatched.append((k, tuple(src_e.shape), tuple(dst.shape)))
+                merged_model[k] = dst.clone()
+                merged_ema[k] = dst.clone()
             else:
-                merged[k] = src.to(dtype=dst.dtype).clone()
+                merged_model[k] = src_m.to(dtype=dst.dtype).clone()
+                merged_ema[k] = src_e.to(dtype=dst.dtype).clone()
         else:
             missing.append(k)
-            merged[k] = dst.clone()
+            merged_model[k] = dst.clone()
+            merged_ema[k] = dst.clone()
     unexpected = sorted(k for k in ema_in if k not in target_sd)
 
     if mismatched:
         print(f"ERROR: shape mismatches: {mismatched}", file=sys.stderr)
         return 2
-    bad_missing = [k for k in missing if not k.startswith("silent_shiv_v1.")]
+    bad_missing = [k for k in missing if not k.startswith(allowed_new_prefixes)]
     if bad_missing:
-        print(f"ERROR: missing non-silent_shiv_v1 keys ({len(bad_missing)}): {bad_missing[:20]}", file=sys.stderr)
+        print(f"ERROR: missing unexpected keys ({len(bad_missing)}): {bad_missing[:20]}", file=sys.stderr)
         return 3
     if unexpected:
         print(f"ERROR: unexpected keys in source ({len(unexpected)}): {unexpected[:20]}", file=sys.stderr)
@@ -134,36 +145,44 @@ def main() -> int:
         print("INFO:", n)
 
     rules_mode = cfg.tokenizer.rules_mode
-    counters: dict[str, Any] = {
-        "version": 0,
-        "updates": 0,
-        "samples_seen": 0,
-        "ema_steps": 0,
-        "negative_staleness_samples": 0,
-    }
-    if rules_mode != "mask":
-        counters["rules"] = {"mode": rules_mode, "free_first_update": 0 if rules_mode == "free" else None}
-
-    rng_state = {
-        "torch": torch.get_rng_state(),
-        "numpy": np.random.default_rng(cfg.seed).bit_generator.state,
-    }
+    if args.preserve_counters and "counters" in ck:
+        counters: dict[str, Any] = dict(ck["counters"])
+        ret_moments: dict[str, Any] = dict(ck.get("ret_moments") or {"n": 0, "mean": 0.0, "m2": 0.0})
+        rng_state: dict[str, Any] = dict(ck["rng"]) if "rng" in ck else {
+            "torch": torch.get_rng_state(),
+            "numpy": np.random.default_rng(cfg.seed).bit_generator.state,
+        }
+    else:
+        counters = {
+            "version": 0,
+            "updates": 0,
+            "samples_seen": 0,
+            "ema_steps": 0,
+            "negative_staleness_samples": 0,
+        }
+        if rules_mode != "mask":
+            counters["rules"] = {"mode": rules_mode, "free_first_update": 0 if rules_mode == "free" else None}
+        ret_moments = {"n": 0, "mean": 0.0, "m2": 0.0}
+        rng_state = {
+            "torch": torch.get_rng_state(),
+            "numpy": np.random.default_rng(cfg.seed).bit_generator.state,
+        }
     extra_out = checkpoint_extra(cfg, vocab, catalog)
     for k in ("vocab_migration_from", "vocab_migration_diff"):
         if k in extra_in:
             extra_out[k] = extra_in[k]
 
-    net.load_state_dict(merged, strict=True)
+    net.load_state_dict(merged_model, strict=True)
     opt_state = _build_empty_optimizer_state(net, cfg)
 
     out_ck = {
         "format": 1,
         "config": cfg.ppo.to_dict(),
-        "model": merged,
-        "ema": {k: v.clone() for k, v in merged.items()},
+        "model": merged_model,
+        "ema": merged_ema,
         "optimizer": opt_state,
         "counters": counters,
-        "ret_moments": {"n": 0, "mean": 0.0, "m2": 0.0},
+        "ret_moments": ret_moments,
         "rng": rng_state,
         "extra": extra_out,
     }
@@ -172,7 +191,8 @@ def main() -> int:
     torch.save(out_ck, out_path)
     print(
         f"Wrote warm-start checkpoint: {out_path} "
-        f"(total_keys={len(merged)}, copied={len(merged) - len(missing)}, new={len(missing)}, unexpected={len(unexpected)})"
+        f"(total_keys={len(merged_model)}, copied={len(merged_model) - len(missing)}, new={len(missing)}, "
+        f"unexpected={len(unexpected)}, updates={counters.get('updates')}, preserve={bool(args.preserve_counters)})"
     )
 
     if args.skip_verify:

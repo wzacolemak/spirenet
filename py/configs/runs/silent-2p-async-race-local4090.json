@@ -72,7 +72,8 @@
   "crystal_mech_v2": true,
   "silent_control_v1": true,
   "silent_control_v2": true,
-  "silent_shiv_v1": true
+  "silent_shiv_v1": true,
+  "synergy_draft_v1": true
  },
  "ppo": {
   "epochs": 1,
@@ -83,28 +84,73 @@
   "adv_norm": true,
   "ent_coef": 0.003,
   "ent_coef_by_kind": [
-   [8, 0.03],
-   [5, 0.03],
-   [7, 0.03]
+   [
+    8,
+    0.03
+   ],
+   [
+    5,
+    0.03
+   ],
+   [
+    7,
+    0.03
+   ]
   ],
   "ent_coef_seat_scaled": false,
   "exploration_by_kind": [
-   [8, 0.025],
-   [5, 0.025],
-   [7, 0.025],
-   [1, 0.01],
-   [6, 0.025]
+   [
+    8,
+    0.025
+   ],
+   [
+    5,
+    0.025
+   ],
+   [
+    7,
+    0.025
+   ],
+   [
+    1,
+    0.01
+   ],
+   [
+    6,
+    0.025
+   ]
   ],
   "exploration_choice_uniform": true,
   "exclude_discard_potion_uniform": true,
   "uniform_kl_by_kind": [
-   [8, 0.003],
-   [5, 0.003],
-   [7, 0.003],
-   [1, 0.001],
-   [2, 0.0005],
-   [3, 0.0005],
-   [6, 0.001]
+   [
+    8,
+    0.003
+   ],
+   [
+    5,
+    0.003
+   ],
+   [
+    7,
+    0.003
+   ],
+   [
+    1,
+    0.001
+   ],
+   [
+    2,
+    0.0005
+   ],
+   [
+    3,
+    0.0005
+   ],
+   [
+    6,
+    0.001
+   ]
   ],
   "ent_normalize": false,
   "vf_coef": 0.5,
@@ -120,7 +166,10 @@
   "total_updates": 0,
   "min_lr_frac": 0.25,
   "weight_decay": 0.0001,
-  "betas": [0.9, 0.999],
+  "betas": [
+   0.9,
+   0.999
+  ],
   "adam_eps": 1e-05,
   "grad_clip": 1.0,
   "target_kl": 0.02,
@@ -178,12 +227,12 @@
    "gamma": 1.0,
    "lam": 0.99,
    "macro_micro": true,
-   "lam_macro": 0.99,
+   "lam_macro": 0.995,
    "lam_micro": 0.99,
    "stitch_segments": true
   },
   "seed": 0,
-  "shaping_end_scale": 0.25,
+  "shaping_end_scale": 0.1,
   "shaping_fade_updates": 1
  },
  "rewards": {
@@ -192,30 +241,60 @@
   "boss": 0.1,
   "win": 1.0,
   "death": -0.1,
-  "hp_coef": 0.1,
+  "hp_coef": 0.03,
   "gamma": 0.9998,
   "kills": "counters",
   "caps_as_failure": true
  },
  "rollout": {
   "segment_len": 256,
-  "max_pending_steps": 1536,
+  "max_pending_steps": 2560,
   "keep_bootstrap_sample": true
  },
  "episodes": {
   "lineups": [
-   ["SILENT+IRONCLAD", 0.14],
-   ["SILENT+DEFECT", 0.14],
-   ["SILENT+REGENT", 0.14],
-   ["SILENT+NECROBINDER", 0.14],
-   ["SILENT+FOOL", 0.12],
-   ["SILENT+SILENT", 0.12],
-   ["SILENT", 0.2]
+   [
+    "SILENT+IRONCLAD",
+    0.14
+   ],
+   [
+    "SILENT+DEFECT",
+    0.14
+   ],
+   [
+    "SILENT+REGENT",
+    0.14
+   ],
+   [
+    "SILENT+NECROBINDER",
+    0.14
+   ],
+   [
+    "SILENT+FOOL",
+    0.12
+   ],
+   [
+    "SILENT+SILENT",
+    0.12
+   ],
+   [
+    "SILENT",
+    0.2
+   ]
   ],
   "ascensions": [
-   [0, 0.3],
-   [5, 0.3],
-   [10, 0.4]
+   [
+    0,
+    0.3
+   ],
+   [
+    5,
+    0.3
+   ],
+   [
+    10,
+    0.4
+   ]
   ],
   "seeds": "rng",
   "lineup_ascensions": []
@@ -302,7 +381,13 @@
   "acting_weights": "ema",
   "confident_keep": 1.0,
   "confident_tau": 0.9,
-  "confident_exempt_kinds": [1, 5, 6, 7, 8]
+  "confident_exempt_kinds": [
+   1,
+   5,
+   6,
+   7,
+   8
+  ]
  },
  "partner": {
   "manifest": "/home/colemak/projects/spire2advisor/checkpoints/partner_pool_v01150.json",
