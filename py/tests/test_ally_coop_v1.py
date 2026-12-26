@@ -573,13 +573,18 @@ def test_real_checkpoint_preserve_counters_upgrade_dry_run(
     assert ck_new["config"]["ally_coop_v1_lr_mult"] == 8.0
 
     # Verify Step-0 forward parity between pre-upgrade and upgraded EMA weights
-    tok = Tokenizer(vocab, cfg.tokenizer, native=False)
-    mcfg_new = cfg.model.config()
-    mcfg_old = dataclasses.replace(mcfg_new, ally_coop_v1=False)
-    net_old = SpireNet(tok.layout, mcfg_old, catalog).eval()
-    net_new = SpireNet(tok.layout, mcfg_new, catalog).eval()
-    net_old.load_state_dict(ck_old["ema"], strict=True)
-    net_new.load_state_dict(ck_new["ema"], strict=True)
+    from spire.evalpanel import load_policy_net
+
+    vocab_path = REPO_ROOT / "host" / "vocab" / "vocab.json"
+    catalog_path = REPO_ROOT / "host" / "vocab" / "catalog.json"
+    net_old, tok_old, _, _ = load_policy_net(
+        ckpt_path, device="cpu", weights="ema", vocab_path=vocab_path, catalog_path=catalog_path
+    )
+    net_new, tok_new, _, _ = load_policy_net(
+        out_pt, device="cpu", weights="ema", vocab_path=vocab_path, catalog_path=catalog_path
+    )
+    net_old.eval()
+    net_new.eval()
 
     frames_raw = [_mk_2p_combat(vocab, with_map_node=True), _mk_2p_card_reward(vocab), _mk_2p_shop(vocab)]
     frames = []
@@ -606,10 +611,11 @@ def test_real_checkpoint_preserve_counters_upgrade_dry_run(
         arr[int(H.N_TABLES)] = 20
         arr[int(H.FRAME_BYTES)] = arr.size * WORD
         frames.append(parse_frame(arr.tobytes()))
-    batch = tok.collate([tok.encode(f) for f in frames])
+    batch_old = tok_old.collate([tok_old.encode(f) for f in frames])
+    batch_new = tok_new.collate([tok_new.encode(f) for f in frames])
     with torch.no_grad():
-        oo = net_old(batch)
-        on = net_new(batch)
+        oo = net_old(batch_old)
+        on = net_new(batch_new)
     for k in OUTPUT_KEYS:
         a, b = oo[k], on[k]
         m = torch.isfinite(a) | torch.isfinite(b)

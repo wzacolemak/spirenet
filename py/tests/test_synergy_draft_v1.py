@@ -324,5 +324,18 @@ def test_real_checkpoint_preserve_counters_upgrade(tmp_path: Path) -> None:
     assert up["counters"]["samples_seen"] == src["counters"]["samples_seen"]
     assert up["counters"]["ema_steps"] == src["counters"]["ema_steps"]
     new_keys = sorted(set(up["model"]) - set(src["model"]))
-    assert new_keys and all(k.startswith(("synergy_draft_v1.", "ally_coop_v1.")) for k in new_keys)
+    assert new_keys and all(
+        k.startswith((
+            "synergy_draft_v1.",
+            "ally_coop_v1.",
+            "draw_top_select_v1.",
+            "dominated_and_power_first_v1.",
+            "enchant_select_v1.",
+            "pile_forecast_v2.",
+            "macro_obs_v1.pubrun_fix_v1.",
+            "calc6r6_inputs_v1.",
+            "ctde_critic_v1.",
+        ))
+        for k in new_keys
+    )
     assert not (set(src["model"]) - set(up["model"]))

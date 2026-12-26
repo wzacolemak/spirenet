@@ -139,6 +139,10 @@ class Segment:
     crit: NDArray[np.int16] | None = None
     bootstrap_c: F32 | None = None
     rewards_c: F32 | None = None
+    # CTDE privileged critic record (None when ctde_critic_v1 is off): teammate pre-action private snapshot
+    values_ctde: F32 | None = None
+    priv_ally: NDArray[np.float16] | None = None
+    bootstrap_ctde: float = 0.0
     # p12: floor + elite + boss portion of rewards per step (filled at release iff shaping fade is active; else None)
     rewards_prog: F32 | None = None
 
@@ -337,7 +341,7 @@ class SiblingBarrier:
 class _Open:
     __slots__ = ("start", "samples", "actions", "logp", "values", "kinds", "n_legal", "versions", "t_first", "t_last",
                  "advice_row", "advice_hp", "advice_rule", "advice_sign", "t_keep", "t_add", "beh_temp",
-                 "beh_max_prob", "values_c", "crit")
+                 "beh_max_prob", "values_c", "crit", "values_ctde", "priv_ally")
 
     def __init__(self, start: int) -> None:
         self.start = start
@@ -359,28 +363,40 @@ class _Open:
         self.beh_max_prob: list[float] = []
         self.values_c: list[NDArray[np.float32]] = []
         self.crit: list[NDArray[np.int16]] = []
+        self.values_ctde: list[float] = []
+        self.priv_ally: list[NDArray[np.float16]] = []
 
     def __len__(self) -> int:
         return len(self.actions)
 
     def seal(self, meta: EpisodeMeta, end: SegmentEnd, boot_value: float, boot_sample: Any, advice: bool,
              judged: bool, taste: bool, beh_temp: bool, *, critic: bool = False,
-             boot_c: NDArray[np.float32] | None = None, beh_max_prob: bool = False) -> Segment:
+             boot_c: NDArray[np.float32] | None = None, beh_max_prob: bool = False,
+             ctde: bool = False, boot_ctde: float = 0.0) -> Segment:
         """``critic``: the segment carries the critic record; ``boot_c`` = the tower's values of s_T (None: zeros, a
-        TERMINAL segment)."""
+        TERMINAL segment). ``ctde``: carries 2P CTDE privileged critic values & ally vectors."""
         samples: Sequence[Any] = self.samples
         if samples and type(samples[0]) is Sample and all(type(x) is Sample for x in samples):
             # compact: the actor's samples are views into whole inference batches
             samples = SampleBlock.from_samples(self.samples)
         assert critic or boot_c is None
+        assert not (critic and ctde), "critic and ctde are mutually exclusive"
         if critic:
             assert (boot_c is None) == (end == SegmentEnd.TERMINAL), "a tower bootstrap exactly when not TERMINAL"
-            crit_seg = dict(values_c=np.stack(self.values_c).astype(np.float32), crit=np.stack(self.crit),
-                            bootstrap_c=(np.zeros(3, np.float32) if boot_c is None
-                                         else np.asarray(boot_c, np.float32).copy()))
+            crit_seg: dict[str, Any] = dict(values_c=np.stack(self.values_c).astype(np.float32), crit=np.stack(self.crit),
+                                            bootstrap_c=(np.zeros(3, np.float32) if boot_c is None
+                                                         else np.asarray(boot_c, np.float32).copy()))
         else:
             crit_seg = {}
-        return Segment(**crit_seg,
+        if ctde:
+            ctde_seg: dict[str, Any] = dict(
+                values_ctde=np.asarray(self.values_ctde, np.float32),
+                priv_ally=np.stack(self.priv_ally).astype(np.float16),
+                bootstrap_ctde=0.0 if end == SegmentEnd.TERMINAL else float(boot_ctde),
+            )
+        else:
+            ctde_seg = {}
+        return Segment(**crit_seg, **ctde_seg,
             meta=meta, start=self.start, samples=samples,
             actions=np.asarray(self.actions, np.int64), logp=np.asarray(self.logp, np.float32),
             values=np.asarray(self.values, np.float32), kinds=np.asarray(self.kinds, np.int8),
@@ -440,15 +456,19 @@ class RolloutStore:
                  advice: bool = False, judged: bool = False, taste: bool = False, beh_temp: bool = False,
                  beh_max_prob: bool = False,
                  critic_k: int = 0, record_prog: bool = False,
-                 barrier: SiblingBarrier | None = None) -> None:
+                 barrier: SiblingBarrier | None = None,
+                 ctde: bool = False) -> None:
         """``critic_k`` > 0 (a critic run's training actor, notes/critic/contract.md 3): every step carries the
         tower's values (3 floats) and its CRIT row (2 + critic_k int16), every non-TERMINAL segment the tower's
-        bootstrap values, every released segment its component rewards."""
+        bootstrap values, every released segment its component rewards. ``ctde=True``: records 2P CTDE values &
+        pre-action teammate private vectors (mutually exclusive with ``critic_k > 0``)."""
         if config.segment_len < 1:
             raise ValueError("segment_len must be >= 1")
         assert critic_k >= 0
+        assert not (critic_k > 0 and ctde), "critic_k > 0 and ctde are mutually exclusive"
         self.critic_k = critic_k
         self.critic = critic_k > 0
+        self.ctde = bool(ctde)
         self.record_prog = record_prog
         self.barrier = barrier
         self.sink = barrier if barrier is not None else sink
@@ -568,19 +588,23 @@ class RolloutStore:
                  policy_version: int, advice: tuple[int, float] | None = None,
                  judged: tuple[int, int] | None = None, *, taste: tuple[float, float] | None = None,
                  beh_temp: float | None = None, beh_max_prob: float | None = None,
-                 critic: tuple[NDArray[np.float32], NDArray[np.int16]] | None = None) -> bool:
+                 critic: tuple[NDArray[np.float32], NDArray[np.int16]] | None = None,
+                 ctde: tuple[float, NDArray[np.float32]] | None = None) -> bool:
         """Record the decision taken at a frame (``advice`` / ``judged``: its advice / habit-rule record, exactly when
         the store records them; ``critic``: the tower's values (3,) and the CRIT row (2 + K,) of the frame, exactly
-        when the store records them). Returns False if the episode was dropped instead (the frame carries the
-        overflow flag); the actor should then reset the env."""
+        when the store records them; ``ctde``: ``(v_ctde, priv_ally32)`` when ``self.ctde``). Returns False if the
+        episode was dropped instead (the frame carries the overflow flag); the actor should then reset the env."""
         assert (advice is not None) == self.advice, "advice record given iff the store records advice"
         assert (judged is not None) == self.judged, "habit-rule record given iff the store records it"
         assert (taste is not None) == self.taste, "taste record given iff the store records it"
         assert (beh_temp is not None) == self.beh_temp, "behaviour temperature given iff the store records it"
         assert (beh_max_prob is not None) == self.beh_max_prob, "behaviour max_prob given iff the store records it"
         assert (critic is not None) == self.critic, "critic record given iff the store records it"
+        assert (ctde is not None) == self.ctde, "ctde record given iff the store records it"
         if critic is not None:
             assert critic[0].shape == (3,) and critic[1].shape == (2 + self.critic_k,) and critic[1].dtype == np.int16
+        if ctde is not None:
+            assert ctde[1].shape == (32,), f"priv_ally must have shape (32,), got {ctde[1].shape}"
         tr = self._tracks.get(env_id)
         if tr is None:
             raise RuntimeError(f"env {env_id}: no open episode")
@@ -596,7 +620,9 @@ class RolloutStore:
             tr.pending.append(op.seal(tr.meta, SegmentEnd.CUT, value, sample if cfg.keep_bootstrap_sample else None,
                                       self.advice, self.judged, self.taste, self.beh_temp, critic=self.critic,
                                       boot_c=None if critic is None else critic[0],
-                                      beh_max_prob=self.beh_max_prob))
+                                      beh_max_prob=self.beh_max_prob,
+                                      ctde=self.ctde,
+                                      boot_ctde=0.0 if ctde is None else float(ctde[0])))
             tr.open = op = _Open(tr.n_steps)
         now = _time()
         if not op.actions:
@@ -625,6 +651,9 @@ class RolloutStore:
         if critic is not None:
             op.values_c.append(critic[0])
             op.crit.append(critic[1])
+        if ctde is not None:
+            op.values_ctde.append(float(ctde[0]))
+            op.priv_ally.append(np.asarray(ctde[1], dtype=np.float16))
         tr.facts.append(facts)
         tr.n_steps += 1
         tr.stats.steps_added += 1
@@ -648,7 +677,8 @@ class RolloutStore:
         return True
 
     def end_episode(self, env_id: int, terminal: Facts, *, bootstrap_value: float | None = None,
-                    bootstrap_sample: Any = None, bootstrap_c: NDArray[np.float32] | None = None) -> Outcome:
+                    bootstrap_sample: Any = None, bootstrap_c: NDArray[np.float32] | None = None,
+                    bootstrap_ctde: float | None = None) -> Outcome:
         """Close the episode with its TERMINAL frame; releases (WIN / LOSS / TRUNCATED) or drops
         (ABORTED / overflow).
 
@@ -691,12 +721,17 @@ class RolloutStore:
                 bootstrap_value, bootstrap_sample = op.values[-1], op.samples[-1]
                 if self.critic:
                     bootstrap_c = op.values_c[-1]
+                if self.ctde:
+                    bootstrap_ctde = op.values_ctde[-1]
+            elif self.ctde and bootstrap_ctde is None:
+                bootstrap_ctde = op.values_ctde[-1]
             seg = op.seal(tr.meta, SegmentEnd.TRUNCATED, bootstrap_value,
                           bootstrap_sample if self.cfg.keep_bootstrap_sample else None, self.advice, self.judged, self.taste, self.beh_temp,
-                          critic=self.critic, boot_c=bootstrap_c, beh_max_prob=self.beh_max_prob)
+                          critic=self.critic, boot_c=bootstrap_c, beh_max_prob=self.beh_max_prob,
+                          ctde=self.ctde, boot_ctde=0.0 if bootstrap_ctde is None else float(bootstrap_ctde))
         else:
             seg = tr.open.seal(tr.meta, SegmentEnd.TERMINAL, 0.0, None, self.advice, self.judged, self.taste, self.beh_temp,
-                               critic=self.critic, beh_max_prob=self.beh_max_prob)
+                               critic=self.critic, beh_max_prob=self.beh_max_prob, ctde=self.ctde, boot_ctde=0.0)
         tr.pending.append(seg)
         censored = tr.released - tr.base  # before this release: the force-released steps (a child's prefix excluded)
         self._release(tr, targets, len(tr.pending))
@@ -716,9 +751,11 @@ class RolloutStore:
         return targets.outcome
 
     def truncate_episode(self, env_id: int, next_facts: Facts, next_value: float, next_sample: Any = None,
-                         next_values_c: NDArray[np.float32] | None = None) -> None:
+                         next_values_c: NDArray[np.float32] | None = None,
+                         next_value_ctde: float | None = None) -> None:
         """Stop the episode without a terminal state at the not-yet-acted frame ``next_facts``
-        (value ``next_value``; a critic store: the tower's values ``next_values_c`` too): every step is released,
+        (value ``next_value``; a critic store: the tower's values ``next_values_c`` too; a ctde store:
+        ``next_value_ctde`` too, falling back to ``next_value`` if omitted): every step is released,
         the last segment bootstraps."""
         assert (next_values_c is not None) == self.critic, "the tower's bootstrap values iff a critic store"
         tr = self._track(env_id)
@@ -729,10 +766,12 @@ class RolloutStore:
             return
         if tr.n_steps > tr.base:
             targets = episode_targets([*tr.facts, next_facts], self.rooms, self.reward_cfg)
+            boot_ctde = float(next_value if next_value_ctde is None else next_value_ctde) if self.ctde else 0.0
             tr.pending.append(tr.open.seal(tr.meta, SegmentEnd.TRUNCATED, next_value,
                                            next_sample if self.cfg.keep_bootstrap_sample else None, self.advice, self.judged, self.taste, self.beh_temp,
                                            critic=self.critic, boot_c=next_values_c,
-                                           beh_max_prob=self.beh_max_prob))
+                                           beh_max_prob=self.beh_max_prob,
+                                           ctde=self.ctde, boot_ctde=boot_ctde))
             self._release(tr, targets, len(tr.pending))
         del self._tracks[env_id]
         if self.barrier is not None and tr.meta.fork_group > 0:
@@ -1063,6 +1102,11 @@ class RolloutBatch:
     rewards_c: F32 | None = None
     adv_c: F64 | None = None
     ret_c: F64 | None = None
+    # CTDE privileged critic (None otherwise)
+    values_ctde: F32 | None = None
+    priv_ally: NDArray[np.float16] | None = None
+    adv_ctde: F32 | None = None
+    ret_ctde: F32 | None = None
     # p12: per-step combat_id, practice fork_group (0 = plain / off) and step offset from the fork door (-1 if fg == 0)
     combat_id: NDArray[np.int32] = field(default_factory=lambda: np.zeros(0, np.int32))
     fork_group: NDArray[np.int64] = field(default_factory=lambda: np.zeros(0, np.int64))
@@ -1108,6 +1152,21 @@ def build_batch(segments: Sequence[Segment], gae_cfg: GAEConfig, current_version
                          rewards_c=_cat(segments, "rewards_c"), adv_c=a4[:, 1:], ret_c=a4[:, 1:] + v4[:, 1:])
     else:
         adv, ret = gae(segments, gae_cfg, values, bootstrap, rewards)
+    ctde = segments[0].values_ctde is not None
+    assert all((s.values_ctde is not None) == ctde for s in segments), "segments with and without the ctde record"
+    assert not (critic and ctde), "critic and ctde segments cannot be mixed"
+    ctde_cols: dict[str, Any] = {}
+    if ctde:
+        assert all(s.priv_ally is not None for s in segments), "ctde segments require priv_ally"
+        v_ctde = _cat(segments, "values_ctde")
+        b_ctde = np.fromiter((s.bootstrap_ctde for s in segments), np.float64, len(segments))
+        adv_ctde, ret_ctde = gae(segments, gae_cfg, v_ctde, b_ctde, rewards)
+        ctde_cols = dict(
+            values_ctde=v_ctde,
+            priv_ally=_cat(segments, "priv_ally"),
+            adv_ctde=adv_ctde,
+            ret_ctde=ret_ctde,
+        )
     lens = np.fromiter((len(s) for s in segments), np.int64, len(segments))
 
     def per_seg(fn: Callable[[Segment], int], dtype: type) -> NDArray[Any]:
@@ -1168,6 +1227,7 @@ def build_batch(segments: Sequence[Segment], gae_cfg: GAEConfig, current_version
         fork_group=fork_group,
         fork_step=fork_step,
         **crit_cols,
+        **ctde_cols,
     )
 
 

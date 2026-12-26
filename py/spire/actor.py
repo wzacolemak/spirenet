@@ -121,6 +121,12 @@ from .hard_case import (
 from .host import EpisodeStats, Host, HostError, HostProcess, HostStateError, HostUnrecoverable, Pending
 from .history import PublicHistory
 from .critic import crit_width, empty_crit, side_batch, truncated
+from .ctde_critic_v1 import (
+    CTDE_ALLY_DIM,
+    PartnerPrivSnapshot,
+    build_main_step_priv_ally,
+    extract_partner_priv_snapshot,
+)
 from .learner import FileWeightSource, WeightSource
 from .metrics import LONG_EPISODE_DECISIONS, ActionStats, EpisodeRecord, StageClock, canonical_lineup, percentiles
 from .model import GraphRunner, PinnedState, SpireNet, import_weights, packed_layout, packed_views
@@ -477,6 +483,7 @@ class PolicyOut:
     pwin_logit: np.ndarray | None = None  # (n,) float32 (when TorchPolicy(include_pwin=True))
     pot_active: np.ndarray | None = None  # (n,) bool rows where combat potion exploration fired
     max_prob: np.ndarray | None = None  # (n,) float32 max_a pi_beh(a|s) (state_only confident filter)
+    values_ctde: np.ndarray | None = None  # (n,) float32 2P CTDE privileged critic value (when ctde=True)
 
 
 class Policy(Protocol):
@@ -595,18 +602,25 @@ class TorchPolicy:
                  combat_temperature: float = 1.0, critic: bool = False, include_pwin: bool = False,
                  potion_exploration: float = 0.0,
                  potion_exploration_rooms: tuple[str, ...] = DEFAULT_POTION_EXPLORATION_ROOMS,
+                 ctde: bool = False,
                  dtype: torch.dtype = torch.bfloat16) -> None:
         """``critic`` (a critic run's training actor, notes/critic/contract.md 3): every launch takes the frames'
         CRIT rows and runs ``SpireNet.forward_critic``; the readback row is logits | value | vc[3] and
-        :class:`PolicyOut` carries ``values_c``. The logits are computed before CRIT is read (FP2)."""
+        :class:`PolicyOut` carries ``values_c``. The logits are computed before CRIT is read (FP2).
+        ``ctde``: every launch takes ``priv_ally`` (n, 32) and runs ``SpireNet.forward_ctde``."""
         assert not frozen or isinstance(weights, FileWeightSource), "a frozen policy reads versions from weight files"
+        assert not (critic and ctde), "TorchPolicy: critic and ctde are mutually exclusive"
         assert not critic or (net.critic is not None and not frozen), \
             "a critic policy: a network with model.critic, not the kickstart teacher"
+        assert not ctde or (getattr(net, "ctde_critic_v1", None) is not None and not frozen), \
+            "a ctde policy: a network with model.ctde_critic_v1, not the kickstart teacher"
         self.critic = critic
+        self.ctde = ctde
+        self.ctde_dim = CTDE_ALLY_DIM if ctde else 0
         self.include_pwin = include_pwin
         self.draw_k = net.critic.cfg.draw_k if critic and net.critic is not None else 0
         self.random_ban_input = bool(getattr(getattr(net, "config", None), "random_ban_input", False))
-        self._n_out = 1 + (_N_VC if critic else 0) + (1 if include_pwin else 0)  # columns after logits: value (| vc) (| pwin)
+        self._n_out = 1 + (_N_VC if critic else 0) + (1 if ctde else 0) + (1 if include_pwin else 0)  # columns after logits: value (| vc | ctde) (| pwin)
         self.frozen = frozen
         if temperature <= 0:
             raise ValueError("temperature must be > 0 (use mode='greedy')")
@@ -650,7 +664,7 @@ class TorchPolicy:
         critic_fwd = torch.compile(net.forward_critic, dynamic=True) if compile_model and critic else None
         self.dtype = dtype
         self.runner = (GraphRunner(fwd, tokenizer, max_graphs=max_graphs, dtype=dtype, critic=critic,  # type: ignore[arg-type]
-                                   critic_forward=critic_fwd, include_pwin=include_pwin)
+                                   critic_forward=critic_fwd, include_pwin=include_pwin, ctde=ctde)
                        if use_graphs and self.cuda else None)
         self._caps: dict[tuple[int, int], BatchShape] = {}
         self._staging: dict[BatchShape, list[dict[str, Any]]] = {}
@@ -757,11 +771,12 @@ class TorchPolicy:
         return cap
 
     def launch(self, samples: Sequence[Sample], n_actions: np.ndarray, rng: np.random.Generator | None = None,
-               greedy_rows: np.ndarray | None = None, crit: np.ndarray | None = None) -> _Launched:
+               greedy_rows: np.ndarray | None = None, crit: np.ndarray | None = None,
+               priv_ally: np.ndarray | None = None) -> _Launched:
         if self.stream is not None:
             with torch.cuda.stream(self.stream):
-                return self._launch(samples, rng, greedy_rows, crit)
-        return self._launch(samples, rng, greedy_rows, crit)
+                return self._launch(samples, rng, greedy_rows, crit, priv_ally)
+        return self._launch(samples, rng, greedy_rows, crit, priv_ally)
 
     def _crit_rows(self, crit: np.ndarray | None, n: int, batch: int) -> np.ndarray | None:
         """The (batch, 2 + K) CRIT input of a launch of ``n`` frames (rows n.. = graph padding); None without the
@@ -774,8 +789,19 @@ class TorchPolicy:
         out[:n] = crit
         return out
 
+    def _priv_rows(self, priv_ally: np.ndarray | None, n: int, batch: int) -> np.ndarray | None:
+        """The (batch, 32) float32 teammate private input of a launch of ``n`` frames; None without CTDE."""
+        assert (priv_ally is not None) == self.ctde, "priv_ally rows are given iff the policy runs CTDE"
+        if priv_ally is None:
+            return None
+        assert priv_ally.shape == (n, self.ctde_dim), priv_ally.shape
+        out = np.zeros((batch, self.ctde_dim), dtype=np.float32)
+        out[:n] = priv_ally.astype(np.float32, copy=False)
+        return out
+
     def _launch(self, samples: Sequence[Sample], rng: np.random.Generator | None = None,
-                greedy_rows: np.ndarray | None = None, crit: np.ndarray | None = None) -> _Launched:
+                greedy_rows: np.ndarray | None = None, crit: np.ndarray | None = None,
+                priv_ally: np.ndarray | None = None) -> _Launched:
         t0 = time.perf_counter_ns()
         n = len(samples)
         kinds_row = np.fromiter((s.raw[0, self._kind_slot] for s in samples), np.int64, n)
@@ -796,6 +822,9 @@ class TorchPolicy:
             crit_b = self._crit_rows(crit, n, shape.batch)
             if crit_b is not None:
                 batch["crit"] = torch.from_numpy(crit_b)
+            priv_b = self._priv_rows(priv_ally, n, shape.batch)
+            if priv_b is not None:
+                batch["priv_ally"] = torch.from_numpy(priv_b)
             free = self._staging.setdefault(shape, [])
             stage = free.pop() if free else {
                 **{k: torch.empty_like(v, pin_memory=True) for k, v in batch.items()},
@@ -808,6 +837,8 @@ class TorchPolicy:
             lv_t = [out["logits"], out["value"][:, None]]
             if self.critic:
                 lv_t.append(out["vc"].float())
+            if self.ctde:
+                lv_t.append(out["ctde_value"].float()[:, None])
             if self.include_pwin:
                 lv_t.append(out["pwin_logit"].float()[:, None])
             host.copy_(torch.cat(lv_t, 1), non_blocking=True)
@@ -821,7 +852,7 @@ class TorchPolicy:
                              greedy_rows, pot_eps, pot_mask)
         batch = self.tok.collate(samples)
         t1 = time.perf_counter_ns()
-        lv = self._eager(batch, self._crit_rows(crit, n, n))
+        lv = self._eager(batch, self._crit_rows(crit, n, n), self._priv_rows(priv_ally, n, n))
         na_out = lv.shape[1] - self._n_out
         choices = (sample_choice_keys(samples, self._verb_slot, na_out,
                                       exclude_discard_potion=self._exclude_discard_potion)
@@ -830,33 +861,43 @@ class TorchPolicy:
         return _Launched(lv, None, None, None, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
                          greedy_rows, pot_eps, pot_mask)
 
-    def _eager(self, batch: Mapping[str, torch.Tensor], crit: np.ndarray | None) -> np.ndarray:
+    def _eager(self, batch: Mapping[str, torch.Tensor], crit: np.ndarray | None,
+               priv_ally: np.ndarray | None = None) -> np.ndarray:
         """The eager forward of a collated batch (no graphs): (n, A + 1) logits | value, or with the critic
-        (n, A + 4) logits | value | vc (plus optional trailing pwin_logit column when ``include_pwin=True``)."""
+        (n, A + 4) logits | value | vc, or with CTDE (n, A + 2) logits | value | ctde_value
+        (plus optional trailing pwin_logit column when ``include_pwin=True``)."""
         with torch.inference_mode(), torch.autocast(self.device.type, dtype=self.dtype, enabled=self.cuda):
             b = batch_to(batch, self.device)
-            o = self.net(b) if crit is None else self.net.forward_critic(b, torch.from_numpy(crit).to(self.device))
+            if crit is not None:
+                o = self.net.forward_critic(b, torch.from_numpy(crit).to(self.device))
+            elif priv_ally is not None:
+                o = self.net.forward_ctde(b, torch.from_numpy(priv_ally).to(self.device))
+            else:
+                o = self.net(b)
             cols = [o["logits"].float(), o["value"].float()[:, None]]
             if crit is not None:
                 cols.append(o["vc"].float())
+            if priv_ally is not None:
+                cols.append(o["ctde_value"].float()[:, None])
             if self.include_pwin:
                 cols.append(o["pwin_logit"].float()[:, None])
             return torch.cat(cols, 1).cpu().numpy()
 
     def launch_encoded(self, enc: EncodedBatch, lo: int, hi: int, n_actions: np.ndarray,
                        rng: np.random.Generator | None = None, greedy_rows: np.ndarray | None = None,
-                       crit: np.ndarray | None = None) -> _Launched:
+                       crit: np.ndarray | None = None, priv_ally: np.ndarray | None = None) -> _Launched:
         """:meth:`launch` for frames ``lo:hi`` of a batch-tokenized :class:`EncodedBatch`: collated
         straight into the recycled pinned staging buffers (no per-sample work, no intermediate
         tensors); the same batch tensors as ``launch(enc.samples()[lo:hi])``. ``crit``: the CRIT rows of frames
-        ``lo:hi`` (a critic policy)."""
+        ``lo:hi`` (a critic policy). ``priv_ally``: teammate private vectors (a CTDE policy)."""
         if self.stream is not None:
             with torch.cuda.stream(self.stream):
-                return self._launch_encoded(enc, lo, hi, rng, greedy_rows, crit)
-        return self._launch_encoded(enc, lo, hi, rng, greedy_rows, crit)
+                return self._launch_encoded(enc, lo, hi, rng, greedy_rows, crit, priv_ally)
+        return self._launch_encoded(enc, lo, hi, rng, greedy_rows, crit, priv_ally)
 
     def _launch_encoded(self, enc: EncodedBatch, lo: int, hi: int, rng: np.random.Generator | None = None,
-                        greedy_rows: np.ndarray | None = None, crit: np.ndarray | None = None) -> _Launched:
+                        greedy_rows: np.ndarray | None = None, crit: np.ndarray | None = None,
+                        priv_ally: np.ndarray | None = None) -> _Launched:
         t0 = time.perf_counter_ns()
         n = hi - lo
         g0 = enc.row0[lo:hi]
@@ -873,7 +914,7 @@ class TorchPolicy:
         if self.runner is None:
             batch = self.tok.collate_encoded(enc, lo, hi)
             t1 = time.perf_counter_ns()
-            lv = self._eager(batch, self._crit_rows(crit, n, n))
+            lv = self._eager(batch, self._crit_rows(crit, n, n), self._priv_rows(priv_ally, n, n))
             na_out = lv.shape[1] - self._n_out
             choices = (sample_choice_keys([enc.sample(i) for i in range(lo, hi)], self._verb_slot, na_out,
                                           exclude_discard_potion=self._exclude_discard_potion)
@@ -890,8 +931,11 @@ class TorchPolicy:
         crit_b = self._crit_rows(crit, n, shape.batch)
         if crit_b is not None:
             stage["_np"]["crit"][:] = crit_b
+        priv_b = self._priv_rows(priv_ally, n, shape.batch)
+        if priv_b is not None:
+            stage["_np"]["priv_ally"][:] = priv_b
         t1 = time.perf_counter_ns()
-        dev = self.runner.run_packed(stage["_buf"], shape, n)  # (n, A + 1): logits | value (| vc), on the device
+        dev = self.runner.run_packed(stage["_buf"], shape, n)  # (n, A + n_out): logits | value (| vc | ctde), on the device
         host = stage["_out"][:n]
         host.copy_(dev, non_blocking=True)
         ev = torch.cuda.Event()
@@ -908,7 +952,10 @@ class TorchPolicy:
         """Pinned host buffers for one in-flight batch of ``shape``: every batch tensor packed into
         one uint8 buffer (``_buf``, one host->device copy per replay; ``_np`` = numpy views the
         collation writes into) and the (logits | value) readback buffer ``_out``."""
-        layout, size = packed_layout(shape, self.tok.width, self.draw_k, random_ban_input=self.random_ban_input)
+        layout, size = packed_layout(
+            shape, self.tok.width, self.draw_k,
+            random_ban_input=self.random_ban_input, ctde_dim=self.ctde_dim,
+        )
         buf = torch.empty(size, dtype=torch.uint8, pin_memory=True)
         views = packed_views(buf, layout)
         return {"_buf": buf, "_np": {k: v.numpy() for k, v in views.items()},
@@ -935,11 +982,14 @@ class TorchPolicy:
             pot_active = (handle.pot_eps > 0.0) & (np.isfinite(lv[:, :na]) & handle.pot_mask).any(1)
         max_prob = np.exp(np.where(np.isfinite(lv[:, :na]), logp_all, -np.inf).max(1)).astype(np.float32)
         vc_end = na + 1 + (_N_VC if self.critic else 0)
+        ctde_col = vc_end if self.ctde else -1
+        pwin_col = vc_end + (1 if self.ctde else 0)
         res = PolicyOut(a, logp, lv[:, na].copy(), ent, handle.collate_ns, handle.launch_ns + time.perf_counter_ns() - t0,
                         t_wait, lv[:, :na].copy(), logp_all, temps, handle.combat,
                         lv[:, na + 1 : vc_end].copy() if self.critic else None,
-                        lv[:, vc_end].copy() if self.include_pwin else None,
-                        pot_active, max_prob)
+                        lv[:, pwin_col].copy() if self.include_pwin else None,
+                        pot_active, max_prob,
+                        lv[:, ctde_col].copy() if self.ctde else None)
         if handle.staging is not None and handle.shape is not None:
             free = self._staging.get(handle.shape)
             if free is not None:
@@ -1101,6 +1151,7 @@ class _Env:
     main_seat: int = -1  # -1 for 1P/shared-weight mode; 0..n-1 for frozen-partner multi-seat mode
     seat_chars: tuple[str, ...] = ()
     partner_cycles: dict[int, CycleBan] = field(default_factory=dict)
+    partner_snap: PartnerPrivSnapshot | None = None  # latest pre-action teammate snapshot (CTDE training only)
 
     def observe_seats(self, frame: Frame) -> None:
         """Keep exact public seat rows and count observable deaths, including repeated deaths after revive.
@@ -1136,6 +1187,7 @@ class _Batch:
     finished: int = 0  # groups finished so far (they finish in launch order)
     kind: int = 0  # _PLAIN, _CHILDREN (practice children) or _SCOUTS (practice v1.1)
     crit: np.ndarray | None = None  # (frames, 2 + K) CRIT rows in batch order (a critic actor; scouts: no hidden rows)
+    priv_ally: np.ndarray | None = None  # (frames, 32) float32 pre-action teammate private summary (CTDE actor)
 
 
 _PLAIN, _CHILDREN, _SCOUTS = 0, 1, 2
@@ -1496,6 +1548,9 @@ class Actor:
         # with the hidden table; the hidden rows reach only CRIT (critic.side), never the tokenizer's Sample
         self.critic = store is not None and store.critic
         assert self.critic == bool(getattr(policy, "critic", False)), "a critic policy iff a critic store"
+        self.ctde = store is not None and store.ctde
+        assert self.ctde == bool(getattr(policy, "ctde", False)), "a ctde policy iff a ctde store"
+        assert not (self.critic and self.ctde), "critic and ctde are mutually exclusive"
         assert not self.critic or (config.mode == "train" and tokenizer.allow_hidden and store is not None
                                    and store.critic_k == cast(TorchPolicy, policy).draw_k), \
             "a critic actor: train mode, tokenizer.allow_hidden, the store's K = the tower's draw_k"
@@ -1881,13 +1936,28 @@ class Actor:
         assert 0 <= acting < len(env.seat_chars), f"partner acting_seat {acting} out of bounds for {env.seat_chars}"
         cb = env.partner_cycles.get(acting)
         assert cb is not None, f"missing partner CycleBan for seat {acting}"
-        action = self.partner_pool.act(
-            env.seat_chars[acting],
-            f,
-            cycle_ban=cb,
-            rng=self._partner_rng,
-            temperature=self.partner_cfg.temperature,
-        )
+        if self.ctde:
+            action, meta = self.partner_pool.act_with_meta(
+                env.seat_chars[acting],
+                f,
+                cycle_ban=cb,
+                rng=self._partner_rng,
+                temperature=self.partner_cfg.temperature,
+            )
+            env.partner_snap = extract_partner_priv_snapshot(
+                f,
+                meta,
+                action,
+                prev_v=None if env.partner_snap is None else env.partner_snap.partner_v,
+            )
+        else:
+            action = self.partner_pool.act(
+                env.seat_chars[acting],
+                f,
+                cycle_ban=cb,
+                rng=self._partner_rng,
+                temperature=self.partner_cfg.temperature,
+            )
         env.frame = None
         try:
             env.host.send_step(action)
@@ -2052,6 +2122,15 @@ class Actor:
                 cc["hdraw_rows"] += sum(0 if f.hdraw is None else int(f.hdraw.shape[0]) for f in frames)
                 cc["rows_kept"] += int(crit[:, 1].sum())
                 cc["truncated"] += sum(truncated(f, c) for f, c in zip(frames, crit))
+        priv_ally = None
+        if self.ctde:
+            if kind == _SCOUTS:
+                priv_ally = np.zeros((len(frames), CTDE_ALLY_DIM), dtype=np.float32)
+            else:
+                priv_ally = np.stack(
+                    [build_main_step_priv_ally(e.partner_snap, f) for e, f in zip(ready, frames)],
+                    axis=0,
+                )
         if not need:
             groups.append((0, len(frames), policy.launch([], n_act, **kw)))
         else:
@@ -2061,12 +2140,16 @@ class Actor:
                     kw["greedy_rows"] = greedy[lo:hi]
                 if crit is not None:
                     kw["crit"] = crit[lo:hi]
+                if priv_ally is not None:
+                    kw["priv_ally"] = priv_ally[lo:hi]
                 h = launch_enc(enc, lo, hi, n_act[lo:hi], **kw) if launch_enc is not None else \
                     policy.launch(samples[lo:hi], n_act[lo:hi], **kw)
                 groups.append((lo, hi, h))
         clock.add(_INFER, time.perf_counter_ns() - t2)
         # refresh() may adopt new weights before this batch is finished; its logits are the old ones
-        self.inflight.append(_Batch(ready, frames, facts, samples, groups, policy.version, enc, kind=kind, crit=crit))
+        self.inflight.append(
+            _Batch(ready, frames, facts, samples, groups, policy.version, enc, kind=kind, crit=crit, priv_ally=priv_ally)
+        )
 
     def _finish(self, b: _Batch) -> None:
         """Wait for every remaining group of a launched batch, send the actions and record."""
@@ -2341,6 +2424,10 @@ class Actor:
                 assert out.values_c is not None and b.crit is not None, "a critic store needs the tower's values"
                 for k, i in enumerate(live):
                     extra[k]["critic"] = (out.values_c[i - lo], b.crit[i])
+            if store.ctde:
+                assert out.values_ctde is not None and b.priv_ally is not None, "a ctde store needs ctde values & priv_ally"
+                for k, i in enumerate(live):
+                    extra[k]["ctde"] = (float(out.values_ctde[i - lo]), b.priv_ally[i])
             for k, i in enumerate(live):
                 cycle = envs[i].cycle
                 stored_facts = facts[i] if cycle is None else \
@@ -2573,6 +2660,7 @@ class Actor:
                 env.cycle.clear()
             env.main_seat = -1
             env.seat_chars = ()
+            env.partner_snap = None
             for cb in env.partner_cycles.values():
                 cb.clear()
             env.version_first = -1
@@ -2704,6 +2792,7 @@ class Actor:
         env.fight = None  # a parent's fight not closed by its TERMINAL: the episode was lost
         env._pre_hist = env._pre_cyc = None
         env.plan_pivot_eval = False
+        env.partner_snap = None
         hc_wake_owner = -1
         if self._hc is not None and env.kid is None and not env.scout:
             hc = self._hc

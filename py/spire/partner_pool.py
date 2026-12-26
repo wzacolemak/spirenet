@@ -19,6 +19,7 @@ import torch
 from .cycle import CycleBan
 from .proto import Frame
 from .removal import load_rule
+from .schema import ResetFlag
 from .tokenize import Tokenizer, batch_to
 from .vocab import Vocab
 
@@ -81,12 +82,24 @@ def make_partner_cycle_ban(vocab: Vocab, removal_ratings: str | Path | None = No
     )
 
 
-def _extend_buckets(tok: Tokenizer, vocab: Vocab, extra: Sequence[int] = EXTRA_TOKEN_BUCKETS) -> Tokenizer:
+def _extend_buckets(
+    tok: Tokenizer,
+    vocab: Vocab,
+    extra: Sequence[int] = EXTRA_TOKEN_BUCKETS,
+    *,
+    allow_calc6r6: bool = False,
+) -> Tokenizer:
     cur = tuple(tok.config.token_buckets)
     add = tuple(b for b in extra if b > max(cur))
-    if not add:
+    need_c6r6 = bool(allow_calc6r6 and not tok.config.calc6r6_inputs)
+    if not add and not need_c6r6:
         return tok
-    cfg = dataclasses.replace(tok.config, token_buckets=cur + add)
+    updates: dict[str, object] = {}
+    if add:
+        updates["token_buckets"] = cur + add
+    if need_c6r6:
+        updates["calc6r6_inputs"] = True
+    cfg = dataclasses.replace(tok.config, **updates)
     return Tokenizer(vocab, cfg)
 
 
@@ -102,12 +115,14 @@ class PartnerPool:
         use_bf16: bool | None = None,
         vocab_path: str | Path = DEFAULT_VOCAB,
         catalog_path: str | Path = DEFAULT_CATALOG,
+        allow_calc6r6: bool = False,
     ) -> None:
         self.manifest_path = Path(manifest_path)
         self.vocab_path = Path(vocab_path)
         self.catalog_path = Path(catalog_path)
         self.device = torch.device(device)
         self.use_bf16 = (self.device.type == "cuda") if use_bf16 is None else bool(use_bf16)
+        self.allow_calc6r6 = bool(allow_calc6r6)
         self.vocab = Vocab.load(self.vocab_path)
 
         raw_manifest: Mapping[str, dict] = json.loads(self.manifest_path.read_text(encoding="utf-8"))
@@ -120,7 +135,7 @@ class PartnerPool:
         flags_set = {int(entry["actor_reset_flags"]) for entry in self.manifest.values()}
         if len(flags_set) != 1:
             raise ValueError(f"incompatible actor_reset_flags across partners: {flags_set}")
-        self.reset_flags = next(iter(flags_set))
+        self.reset_flags = next(iter(flags_set)) | (int(ResetFlag.CALC6R6_TRUTH) if self.allow_calc6r6 else 0)
 
         from .evalpanel import load_policy_net
 
@@ -138,7 +153,7 @@ class PartnerPool:
             net.eval()
             for p in net.parameters():
                 p.requires_grad_(False)
-            tok = _extend_buckets(tok, self.vocab)
+            tok = _extend_buckets(tok, self.vocab, allow_calc6r6=self.allow_calc6r6)
             self._models[char] = (net, tok, ver)
 
     @property
@@ -161,6 +176,29 @@ class PartnerPool:
         temperature: float = 0.0,
     ) -> int:
         """Select one legal action index for ``char_name`` from its own SEAT-view frame."""
+        action, _meta = self.act_with_meta(
+            char_name,
+            frame,
+            cycle_ban=cycle_ban,
+            rng=rng,
+            temperature=temperature,
+        )
+        return action
+
+    def act_with_meta(
+        self,
+        char_name: str,
+        frame: Frame,
+        *,
+        cycle_ban: CycleBan | None = None,
+        rng: np.random.Generator | None = None,
+        temperature: float = 0.0,
+    ) -> tuple[int, dict[str, float]]:
+        """Select one legal action and return training-only partner evaluation metadata.
+
+        On forced single-action frames (``n_actions == 1``), skips the forward pass and returns
+        ``{"has_net": 0.0}``.
+        """
         key = char_name.upper()
         if key not in self._models:
             raise KeyError(f"character {char_name!r} is not loaded in PartnerPool ({self.characters})")
@@ -177,7 +215,7 @@ class PartnerPool:
         if n_actions == 1:
             if cycle_ban is not None:
                 cycle_ban.record(frame, 0)
-            return 0
+            return 0, {"has_net": 0.0}
 
         if sample is None:
             sample = tok.encode(frame)
@@ -190,6 +228,10 @@ class PartnerPool:
             else:
                 out = net(batch)
             logits_t = out["logits"][0, :n_actions].float()
+            val_f = float(out["value"][0].float().item())
+            pwin_f = float(torch.sigmoid(out["pwin_logit"][0].float()).item())
+            floors_f = float(out["floors_pred"][0].float().item())
+            hp_pred_f = float(out["hp_pred"][0].float().item())
 
         logits = logits_t.cpu().numpy()
         if not np.all(np.isfinite(logits)):
@@ -205,6 +247,21 @@ class PartnerPool:
                     masked[b] = -np.inf
             if np.any(np.isfinite(masked)):
                 logits = masked
+
+        finite_mask = np.isfinite(logits)
+        n_fin = int(finite_mask.sum())
+        if n_fin > 1:
+            z = np.where(finite_mask, logits - float(np.max(logits[finite_mask])), -np.inf)
+            ez = np.where(finite_mask, np.exp(z), 0.0)
+            ez_sum = float(ez.sum())
+            if np.isfinite(ez_sum) and ez_sum > 0.0:
+                p_ent = ez[finite_mask] / ez_sum
+                h_val = float(-np.sum(p_ent * np.log(np.maximum(p_ent, 1e-12))))
+                norm_ent = float(np.clip(h_val / math.log(float(n_fin)), 0.0, 1.0))
+            else:
+                norm_ent = 0.0
+        else:
+            norm_ent = 0.0
 
         if temperature <= 0.0:
             action = int(np.argmax(logits))
@@ -222,4 +279,12 @@ class PartnerPool:
 
         if cycle_ban is not None:
             cycle_ban.record(frame, action)
-        return action
+        meta = {
+            "has_net": 1.0,
+            "value": val_f if math.isfinite(val_f) else 0.0,
+            "pwin": pwin_f if math.isfinite(pwin_f) else 0.5,
+            "floors": floors_f if math.isfinite(floors_f) else 0.0,
+            "hp_pred": hp_pred_f if math.isfinite(hp_pred_f) else 0.0,
+            "norm_ent": norm_ent if math.isfinite(norm_ent) else 0.0,
+        }
+        return action, meta

@@ -47,6 +47,7 @@ from .tokenize import (CALC_ENTS, CYCLE_BAN_SLOTS, HISTORY_ROWS, HISTORY_STATS, 
                        SYMLOG_CLIP, Batch, BatchShape, EncodedBatch, Ent, FeatureDecoder, Mode, Sample, SampleBlock,
                        TokenLayout, Tokenizer, history_width)
 from .critic import CriticConfig, CriticTower, crit_width
+from .ctde_critic_v1 import CTDE_ALLY_DIM, CtdeCriticV1Module
 from .calc5_inputs import Calc5InputsModule
 from .calc6_inputs import Calc6InputsModule
 from .calc6r6_inputs_v1 import Calc6r6InputsV1Module
@@ -565,6 +566,8 @@ class ModelConfig:
     """Zero-init pure-Python Dominated-Action & Power-Buff-First v1 specialist (all-character)."""
     enchant_select_v1: bool = False
     """Zero-init pure-Python 22-Enchantment Awareness v1 specialist on DECK_ENCHANT (all-character)."""
+    ctde_critic_v1: bool = False
+    """Training-only 2P CTDE Privileged Critic (HL-Gauss residual on detached trunk + teammate private state)."""
 
     def __post_init__(self) -> None:
         if isinstance(self.critic, Mapping):  # ModelConfig(**asdict(...)) round trip (checkpoints, kickstart)
@@ -615,6 +618,10 @@ class ModelConfig:
         assert isinstance(self.draw_top_select_v1, bool), f"draw_top_select_v1 {self.draw_top_select_v1!r}: bool"
         assert isinstance(self.dominated_and_power_first_v1, bool), f"dominated_and_power_first_v1 {self.dominated_and_power_first_v1!r}: bool"
         assert isinstance(self.enchant_select_v1, bool), f"enchant_select_v1 {self.enchant_select_v1!r}: bool"
+        assert isinstance(self.ctde_critic_v1, bool), f"ctde_critic_v1 {self.ctde_critic_v1!r}: bool"
+        assert not self.ctde_critic_v1 or self.value_bins > 0, "ctde_critic_v1 requires value_bins > 0"
+        assert not (self.ctde_critic_v1 and self.critic is not None), \
+            "ctde_critic_v1 and model.critic (1P draw-order tower) are mutually exclusive"
 
     def to_dict(self) -> dict[str, Any]:
         return model_config_dict(self)
@@ -707,6 +714,8 @@ def model_config_dict(config: ModelConfig) -> dict[str, Any]:
         del d["dominated_and_power_first_v1"]
     if not config.enchant_select_v1:
         del d["enchant_select_v1"]
+    if not config.ctde_critic_v1:
+        del d["ctde_critic_v1"]
     return d
 
 
@@ -1255,6 +1264,10 @@ class SpireNet(nn.Module):
         if config.enchant_select_v1:
             with torch.random.fork_rng(devices=[]):
                 self.enchant_select_v1 = EnchantSelectV1Module(layout, d, catalog, config.init_std)
+        self.ctde_critic_v1: CtdeCriticV1Module | None = None
+        if config.ctde_critic_v1:
+            with torch.random.fork_rng(devices=[]):
+                self.ctde_critic_v1 = CtdeCriticV1Module(d, config.value_bins, init_std=config.init_std)
         # Dense character-vocab-id -> expert-slot mapping so REGENT (8) and SILENT (10) never collide on expert 7.
         n_char_rows = max(layout.regions["character"][1], max(1, config.char_experts))
         c2e = torch.arange(n_char_rows, dtype=torch.long).clamp(0, max(0, config.char_experts - 1))
@@ -1417,6 +1430,17 @@ class SpireNet(nn.Module):
         out, h, c = self._forward(batch, flags=flags)
         vc, win_logit = self.critic(h, c, batch["tok_mask"], crit)
         return {**out, "vc": vc, "win_logit_c": win_logit}
+
+    def forward_ctde(
+        self, batch: Batch, priv_ally: Tensor, *, flags: BatchFastFlags = FULL_FAST_FLAGS
+    ) -> dict[str, Tensor]:
+        """``forward``'s outputs (strictly public; zero leakage from ``priv_ally``) plus ``ctde_value`` and
+        ``ctde_value_logits`` computed from detached ``h[:, 0]`` and detached ``value_logits``."""
+        assert self.ctde_critic_v1 is not None, "forward_ctde needs model.ctde_critic_v1"
+        assert self.val_dist is not None, "forward_ctde needs HL-Gauss value_bins > 0"
+        out, h, _c = self._forward(batch, flags=flags)
+        ctde_out = self.ctde_critic_v1(h[:, 0], out["value_logits"], priv_ally, self.val_centers)
+        return {**out, **ctde_out}
 
     def _forward_critic_with_pre(
         self, batch: Batch, crit: Tensor, _pre: dict[str, Any], *, flags: BatchFastFlags = FULL_FAST_FLAGS
@@ -2146,9 +2170,9 @@ _PACK_ALIGN = 64
 
 
 def batch_field_shapes(shape: BatchShape, width: int, draw_k: int = 0, *,
-                       random_ban_input: bool = False) -> dict[str, tuple[int, ...]]:
+                       random_ban_input: bool = False, ctde_dim: int = 0) -> dict[str, tuple[int, ...]]:
     """Tensor shapes of a batch collated with ``shape=shape`` (``draw_k`` > 0: plus the critic's ``crit``;
-    ``random_ban_input``: plus ``ban_card_ids``)."""
+    ``random_ban_input``: plus ``ban_card_ids``; ``ctde_dim`` > 0: plus ``priv_ally``)."""
     B, T, A, M = shape.batch, shape.tokens, shape.actions, shape.rows
     out = {"types": (M,), "raw": (M, width), "rel": (M, 3), "dest": (M,), "edges": (shape.edges, 3),
            "tok_mask": (B, T), "act_mask": (B, A), "kid_mask": (shape.kids,), "var_mask": (shape.vars,),
@@ -2157,22 +2181,26 @@ def batch_field_shapes(shape: BatchShape, width: int, draw_k: int = 0, *,
         out["crit"] = (B, crit_width(draw_k))
     if random_ban_input:
         out["ban_card_ids"] = (B, MAX_RANDOM_BAN_CARDS)
+    if ctde_dim:
+        out["priv_ally"] = (B, ctde_dim)
     return out
 
 
 def packed_layout(shape: BatchShape, width: int,
                   draw_k: int = 0, *,
-                  random_ban_input: bool = False) -> tuple[dict[str, tuple[int, tuple[int, ...], torch.dtype]], int]:
+                  random_ban_input: bool = False,
+                  ctde_dim: int = 0) -> tuple[dict[str, tuple[int, tuple[int, ...], torch.dtype]], int]:
     """Byte layout of all batch tensors of ``shape`` in one buffer: ``{key: (offset, shape, dtype)}``, size. With
     ``draw_k`` > 0 the critic's side input ``crit`` (B, 2 + K) int16 follows the batch fields (notes/critic/contract.md
     3: CRIT is one more packed input of the actor's graph). With ``random_ban_input`` True, ``ban_card_ids``
-    (B, MAX_RANDOM_BAN_CARDS) int16 follows."""
-    shapes = batch_field_shapes(shape, width, draw_k, random_ban_input=random_ban_input)
+    (B, MAX_RANDOM_BAN_CARDS) int16 follows. With ``ctde_dim`` > 0, ``priv_ally`` (B, ctde_dim) float32 follows."""
+    shapes = batch_field_shapes(shape, width, draw_k, random_ban_input=random_ban_input, ctde_dim=ctde_dim)
     out: dict[str, tuple[int, tuple[int, ...], torch.dtype]] = {}
     off = 0
     fields = (BATCH_FIELDS
               + ((("crit", torch.int16),) if draw_k else ())
-              + ((("ban_card_ids", torch.int16),) if random_ban_input else ()))
+              + ((("ban_card_ids", torch.int16),) if random_ban_input else ())
+              + ((("priv_ally", torch.float32),) if ctde_dim else ()))
     for k, dt in fields:
         n = math.prod(shapes[k]) * torch.empty((), dtype=dt).element_size()
         out[k] = (off, shapes[k], dt)
@@ -2204,27 +2232,33 @@ class GraphRunner:
     def __init__(self, net: SpireNet, tokenizer: Tokenizer, *, max_graphs: int = 32,
                  dtype: torch.dtype = torch.bfloat16, critic: bool = False,
                  critic_forward: Callable[[Batch, Tensor], dict[str, Tensor]] | None = None,
-                 include_pwin: bool = False) -> None:
+                 include_pwin: bool = False, ctde: bool = False) -> None:
         """``critic=True`` (a critic run's training actor): the graphs run ``forward_critic`` on the batch's ``crit``
         and the packed readback row is ``logits | value | vc[3]``; else ``forward`` (the tower is not in the graph).
-        ``include_pwin=True`` appends ``pwin_logit`` as one extra float32 column after ``value`` (or ``vc``) so
+        ``ctde=True``: the graphs run ``forward_ctde`` on ``priv_ally`` and append ``ctde_value``.
+        ``include_pwin=True`` appends ``pwin_logit`` as one extra float32 column after ``value`` (or ``vc``/``ctde``) so
         search/ExIt workers read ``pwin_logit`` from the same CUDA-graphed forward with zero extra passes.
         ``critic_forward`` (critic only): the callable the graphs run instead of ``net.forward_critic`` - its
         ``torch.compile`` (tree p7)."""
         self.net, self.tok, self.dtype, self.max_graphs = net, tokenizer, dtype, max_graphs
+        orig_net = getattr(net, "_orig_mod", net)
+        assert not (critic and ctde), "GraphRunner: critic and ctde are mutually exclusive"
         assert not critic or net.critic is not None, "GraphRunner(critic=True) needs a network with model.critic"
+        assert not ctde or getattr(orig_net, "ctde_critic_v1", None) is not None, \
+            "GraphRunner(ctde=True) needs a network with model.ctde_critic_v1"
         assert critic_forward is None or critic, "critic_forward is the entry of a critic graph"
         self.critic = critic
+        self.ctde = ctde
+        self.ctde_dim = CTDE_ALLY_DIM if ctde else 0
         self.include_pwin = include_pwin
         self._critic_forward = (critic_forward if critic_forward is not None else net.forward_critic) if critic else None
         self.draw_k = net.critic.cfg.draw_k if critic and net.critic is not None else 0
-        orig_net = getattr(net, "_orig_mod", net)
         self.random_ban_input = bool(getattr(getattr(orig_net, "config", None), "random_ban_input", False))
         self._has_crystal_mod = bool(
             getattr(orig_net, "crystal_mech", None) is not None
             or getattr(orig_net, "crystal_mech_v2", None) is not None
         )
-        fwd_target = self._critic_forward if critic else net
+        fwd_target = self._critic_forward if critic else (orig_net.forward_ctde if ctde else net)
         try:
             self._fwd_takes_flags = isinstance(fwd_target, (SpireNet, CompiledSpireNet)) or (
                 "flags" in inspect.signature(fwd_target).parameters  # type: ignore[arg-type]
@@ -2280,6 +2314,11 @@ class GraphRunner:
             if self._fwd_takes_flags:
                 return self._critic_forward(b, inputs["crit"], flags=flags)  # type: ignore[call-arg]
             return self._critic_forward(b, inputs["crit"])
+        if self.ctde:
+            b = {k: v for k, v in inputs.items() if k != "priv_ally"}
+            if self._fwd_takes_flags:
+                return self.net.forward_ctde(b, inputs["priv_ally"], flags=flags)
+            return self.net.forward_ctde(b, inputs["priv_ally"])
         if self._fwd_takes_flags:
             return self.net(inputs, flags=flags)  # type: ignore[call-arg]
         return self.net(inputs)
@@ -2288,6 +2327,8 @@ class GraphRunner:
         lv = [outputs["logits"].float(), outputs["value"].float()[:, None]]
         if self.critic:
             lv.append(outputs["vc"].float())
+        if self.ctde:
+            lv.append(outputs["ctde_value"].float()[:, None])
         if self.include_pwin:
             lv.append(outputs["pwin_logit"].float()[:, None])
         return torch.cat(lv, 1)
@@ -2315,7 +2356,8 @@ class GraphRunner:
             dev_buf.copy_(host, non_blocking=True)
             inputs = packed_views(
                 dev_buf,
-                packed_layout(shape, self.tok.width, self.draw_k, random_ban_input=self.random_ban_input)[0],
+                packed_layout(shape, self.tok.width, self.draw_k,
+                              random_ban_input=self.random_ban_input, ctde_dim=self.ctde_dim)[0],
             )
             with CAPTURE_LOCK, torch.autocast("cuda", dtype=self.dtype, cache_enabled=False):
                 outputs = self._net(inputs, flags)
@@ -2390,12 +2432,14 @@ class GraphRunner:
             dev_buf = packed.to(self.device)
             inputs = packed_views(
                 dev_buf,
-                packed_layout(shape, self.tok.width, self.draw_k, random_ban_input=self.random_ban_input)[0],
+                packed_layout(shape, self.tok.width, self.draw_k,
+                              random_ban_input=self.random_ban_input, ctde_dim=self.ctde_dim)[0],
             )
         else:
             assert batch is not None
             inputs = {k: v.to(self.device) for k, v in batch.items()}
         assert ("crit" in inputs) == self.critic, "a critic graph takes crit, any other graph none"
+        assert ("priv_ally" in inputs) == self.ctde, "a ctde graph takes priv_ally, any other graph none"
         side = torch.cuda.Stream(self.device)
         side.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(side), torch.autocast("cuda", dtype=self.dtype, cache_enabled=False):
@@ -2411,6 +2455,7 @@ class GraphRunner:
                 outputs["_lv"] = self._pack_lv(outputs)
         g = _Graph(graph, inputs, outputs, dev_buf)
         assert not self.critic or "vc" in outputs
+        assert not self.ctde or "ctde_value" in outputs
         key = self._graph_key(shape, flags)
         self.graphs[key] = g
         self.captures += 1

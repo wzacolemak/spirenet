@@ -186,6 +186,7 @@ class ModelSection:
     draw_top_select_v1: bool = False
     dominated_and_power_first_v1: bool = False
     enchant_select_v1: bool = False
+    ctde_critic_v1: bool = False
 
     def config(self) -> ModelConfig:
         config = self.override if self.override is not None else PRESETS[self.preset]
@@ -219,6 +220,8 @@ class ModelSection:
         else:
             assert (self.value_vmin, self.value_vmax, self.value_sigma) == (-0.5, 2.5, 0.05), \
                 "model.value_vmin/vmax/sigma require model.value_bins > 0"
+        if self.ctde_critic_v1:
+            config = dataclasses.replace(config, ctde_critic_v1=True)
         if self.char_experts != 0 or self.char_expert_ff != 0:
             assert self.override is None or self.override.char_experts == 0, \
                 "model.char_experts and model.override.char_experts: set one"
@@ -602,6 +605,9 @@ def check_critic(cfg: TrainConfig) -> None:
     assert not carries_hidden(cfg.actor.reset_flags), "actor.reset_flags must not carry bit 10 (HIDDEN, 1024)"
     on = cfg.ppo.critic is not None
     assert on == (cfg.model.config().critic is not None), "ppo.critic and model.critic come together"
+    ctde_on = cfg.ppo.ctde_critic is not None
+    assert ctde_on == bool(cfg.model.config().ctde_critic_v1), "ppo.ctde_critic and model.ctde_critic_v1 come together"
+    assert not (on and ctde_on), "ppo.critic and ppo.ctde_critic are mutually exclusive"
     assert not cfg.migrate_critic or on, "--migrate-critic needs ppo.critic and model.critic"
     # kickstart phase 0: the teacher acts and has no tower, so no actor could store the tower's values (not built)
     assert not (on and cfg.ppo.kickstart.on and cfg.ppo.kickstart.phase == 0), \
@@ -1259,6 +1265,7 @@ def acting_policy(cfg: TrainConfig, tok: Tokenizer, catalog: Catalog | None, dev
                        frozen=frozen, combat_temperature=cfg.ppo.combat_temperature,
                        critic=cfg.ppo.critic is not None, potion_exploration=cfg.ppo.potion_exploration,
                        potion_exploration_rooms=cfg.ppo.potion_exploration_rooms,
+                       ctde=cfg.ppo.ctde_critic is not None,
                        dtype=torch.float16 if cfg.ppo.fp16 else torch.bfloat16)
 
 
@@ -1287,6 +1294,7 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
         a.reset_flags
         | (int(ResetFlag.STRUCTURED_REFS) if cfg.tokenizer.structured_obs else 0)
         | (int(ResetFlag.PUBLIC_INPUTS_V2) if cfg.tokenizer.public_inputs_v2 else 0)
+        | (int(ResetFlag.CALC6R6_TRUTH) if cfg.tokenizer.calc6r6_inputs else 0)
     )
     if critic:
         assert cfg.ppo.critic is not None and cfg.model.config().critic is not None
@@ -1341,7 +1349,8 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
                                            and cfg.learner.confident_unbiased_mode == "state_only"),
                              critic_k=crit_cfg.draw_k if critic and crit_cfg is not None else 0,
                              record_prog=cfg.ppo.shaping_fade_updates > 0 and cfg.ppo.shaping_end_scale != 1.0,
-                             barrier=barrier)
+                             barrier=barrier,
+                             ctde=cfg.ppo.ctde_critic is not None)
         # the seed stream includes the run's start count: a resumed run never replays the episodes of an earlier
         # start (py-review 5.6)
         excluded_seeds = panel_seeds() | eval_panel_seeds(cfg)
@@ -1441,6 +1450,7 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
                 use_bf16=cfg.partner.use_bf16,
                 vocab_path=vocab_p,
                 catalog_path=cat_p,
+                allow_calc6r6=bool(cfg.tokenizer.calc6r6_inputs),
             )
             assert partner_pool.reset_flags == reset_flags, (
                 f"partner_pool reset_flags 0x{partner_pool.reset_flags:X} != host reset_flags 0x{reset_flags:X}"
@@ -2404,7 +2414,8 @@ def _learner_fields(m: dict[str, Any]) -> dict[str, Any]:
             "exit_step_ms", "exit_live_n", "exit_legacy_n", "exit_live_share", "exit_live_top1_acc",
             "exit_active_frac",
             "plan_v_mean", "plan_v_spread", "plan_teach_bonus_cur", "plan_samples", "plan_teach",
-            "plan_lr", "plan_follow_ema", "plan_follow_judged", "plan_teach_released_at", "plan_commit_steps")
+            "plan_lr", "plan_follow_ema", "plan_follow_judged", "plan_teach_released_at", "plan_commit_steps",
+            "ally_coop_v1_lr", "specialist_v2_lr", "ctde_critic")
     return {k: m[k] for k in keep if k in m}
 
 

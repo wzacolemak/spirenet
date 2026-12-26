@@ -41,6 +41,7 @@ from .distributions import (batch_choice_keys, batch_potion_mask, choice_uniform
                             kind_coefficients, legal_uniform_log_probs, potion_mix_log_probs, uniform_cross_entropy)
 from .kickstart import distil_sums, kick_loss, smooth_table
 from .critic import empty_crit
+from .ctde_critic_v1 import CTDE_ALLY_DIM
 from .model import CAPTURE_LOCK, SpireNet, capture_graph, hl_gauss_probs, packed_layout, packed_views
 from .rules import teach_loss
 from .schema import ActionCol
@@ -66,9 +67,12 @@ CRITIC_PF_COLS = ("ret_win", "ret_prog", "ret_surv")
 columns of the contract are out of v1): the tower's targets RET_WIN (in [0, 1]), RET_PROG, RET_SURV."""
 C_RWIN, C_RPROG, C_RSURV = range(NF, NF + len(CRITIC_PF_COLS))
 NF_CRITIC = NF + len(CRITIC_PF_COLS)
-DEN_COLS = ("pol", "win", "floors", "hp", "all", "v_scale", "epoch0", "val_w")
-"""Minibatch-level scalars of the loss: denominators, the value-loss scale, the epoch-0 flag and IPW value weight sum."""
-(D_POL, D_WIN, D_FLO, D_HP, D_ALL, D_VSCALE, D_E0, D_VALW) = range(len(DEN_COLS))
+CTDE_PF_COLS = ("ret_ctde",)
+C_RET_CTDE = NF
+NF_CTDE = NF + len(CTDE_PF_COLS)
+DEN_COLS = ("pol", "win", "floors", "hp", "all", "v_scale", "epoch0", "val_w", "ctde")
+"""Minibatch-level scalars of the loss: denominators, the value-loss scale, the epoch-0 flag, IPW value weight sum, and CTDE denominator."""
+(D_POL, D_WIN, D_FLO, D_HP, D_ALL, D_VSCALE, D_E0, D_VALW, D_CTDE) = range(len(DEN_COLS))
 _ALIGN = 64
 
 
@@ -165,6 +169,9 @@ class MicroStepper:
     rules_acc: Tensor | None = None
     critic_acc: Tensor | None = None  # the critic's loss sums (WIN, PROG, SURV) of the update (a critic learner)
     critic = False  # a critic learner's stepper (set in __init__; class defaults for steppers built without it)
+    ctde_acc: Tensor | None = None  # 2P CTDE critic sums (loss_ctde, |v_ctde - v_pub| sum, n_priv)
+    ctde = False
+    ctde_dim = 0
     draw_k = 0
     nf = NF
     _hl_gauss: bool = False  # HL-Gauss distributional value head (set in __init__; class defaults for __new__ tests)
@@ -179,16 +186,21 @@ class MicroStepper:
                  acc: "_Accum", *, graphs: bool, autocast: bool = True, n_stages: int = 3,
                  compile_model: bool = False, teacher: nn.Module | None = None, kick_acc: Tensor | None = None,
                  rules_coef: Tensor | None = None, rules_acc: Tensor | None = None,
-                 critic_acc: Tensor | None = None, ipw_value: bool = False) -> None:
+                 critic_acc: Tensor | None = None, ipw_value: bool = False,
+                 ctde_acc: Tensor | None = None) -> None:
         """``critic_acc`` (iff ``cfg.critic``): the device sums of the critic losses; the micro-batch then carries
         CRIT (:func:`spire.model.packed_layout` with the tower's draw_k), the columns :data:`CRITIC_PF_COLS` and
-        the forward is ``forward_critic`` (notes/critic/contract.md 4.3)."""
+        the forward is ``forward_critic`` (notes/critic/contract.md 4.3). ``ctde_acc`` (iff ``cfg.ctde_critic``):
+        2P CTDE privileged critic device sums and ``priv_ally`` packed input."""
         if device.type != "cuda":
             raise ValueError("MicroStepper needs a CUDA device")
         self.model, self.tok, self.cfg, self.device, self.acc = model, tokenizer, cfg, device, acc
         self.critic = cfg.critic is not None
+        self.ctde = cfg.ctde_critic is not None
         self.ipw_value = ipw_value
+        assert not (self.critic and self.ctde), "ppo.critic and ppo.ctde_critic are mutually exclusive"
         assert self.critic == (critic_acc is not None), "critic loss sums iff ppo.critic"
+        assert self.ctde == (ctde_acc is not None), "ctde loss sums iff ppo.ctde_critic"
         mcfg = getattr(model, "config", None)
         self.random_ban_input = bool(mcfg is not None and getattr(mcfg, "random_ban_input", False))
         self._hl_gauss = bool(mcfg is not None and getattr(mcfg, "value_bins", 0) > 0)
@@ -203,8 +215,10 @@ class MicroStepper:
             self._val_edges = None
             self._val_vmin = self._val_vmax = self._val_sigma = 0.0
         self.critic_acc = critic_acc
+        self.ctde_acc = ctde_acc
         self.draw_k = getattr(model, "critic").cfg.draw_k if self.critic else 0
-        self.nf = NF_CRITIC if self.critic else NF
+        self.ctde_dim = CTDE_ALLY_DIM if self.ctde else 0
+        self.nf = NF_CTDE if self.ctde else (NF_CRITIC if self.critic else NF)
         # torch.compile of the forward (dynamic shapes; the loss stays eager). Compiling inside a graph capture is not
         # allowed, so with graphs every capture is preceded by an eager warm-up step (which may recompile).
         self.compiled = compile_model
@@ -213,6 +227,8 @@ class MicroStepper:
         # compiled on its own; tree p7)
         self.fwd_critic: Any = ((torch.compile(model.forward_critic, dynamic=True) if compile_model  # type: ignore[operator]
                                  else model.forward_critic) if self.critic else None)
+        self.fwd_ctde: Any = ((torch.compile(model.forward_ctde, dynamic=True) if compile_model  # type: ignore[operator]
+                               else model.forward_ctde) if self.ctde else None)
         self._choice_verb_slot = tokenizer.layout.slot(Ent.ACTION, ActionCol.VERB)
         self._exploration = (torch.as_tensor(exploration_table(cfg.exploration_by_kind), device=device)
                              if cfg.exploration_by_kind else None)
@@ -260,14 +276,14 @@ class MicroStepper:
 
     # ------------------------------------------------------------------ minibatch scalars
     def set_den(self, pol: float, win: float, floors: float, hp: float, n_all: float, v_scale: float,
-                epoch0: bool, val_w: float | None = None) -> None:
+                epoch0: bool, val_w: float | None = None, ctde_den: float = 1.0) -> None:
         k = self._den_k
         self._den_k = (k + 1) % len(self._den_host)
         if self._den_ev[k] is not None:
             self._den_ev[k].synchronize()
         h = self._den_host[k]
         h.copy_(torch.tensor([pol, win, floors, hp, n_all, v_scale, float(epoch0),
-                              n_all if val_w is None else val_w], dtype=torch.float32))
+                              n_all if val_w is None else val_w, max(1.0, float(ctde_den))], dtype=torch.float32))
         self.den.copy_(h, non_blocking=True)
         ev = torch.cuda.Event()
         ev.record()
@@ -310,7 +326,10 @@ class MicroStepper:
         r = self._res.get(shape)
         if r is not None:
             return r
-        layout, nb = packed_layout(shape, self.tok.width, self.draw_k, random_ban_input=self.random_ban_input)
+        layout, nb = packed_layout(
+            shape, self.tok.width, self.draw_k,
+            random_ban_input=self.random_ban_input, ctde_dim=self.ctde_dim,
+        )
         B = shape.batch
         NF = self.nf  # noqa: N806  (a critic learner: PF_COLS + CRITIC_PF_COLS)
         off_f = -(-nb // _ALIGN) * _ALIGN
@@ -363,7 +382,7 @@ class MicroStepper:
         model = self.model
         if type(model) is not SpireNet or model.config.id_dropout or torch.is_anomaly_enabled():
             return False
-        if self.teacher is not None or self.critic:
+        if self.teacher is not None or self.critic or self.ctde:
             return False
         hooks = torch.nn.modules.module
         if (hooks._global_forward_hooks or hooks._global_forward_pre_hooks or hooks._global_backward_hooks
@@ -380,6 +399,8 @@ class MicroStepper:
             tensors.append(self.rules_acc)
         if self.kick_acc is not None:
             tensors.append(self.kick_acc)
+        if self.ctde_acc is not None:
+            tensors.append(self.ctde_acc)
         return tensors
 
     def save_micro_state(self) -> tuple[int, int]:
@@ -423,7 +444,8 @@ class MicroStepper:
             slot.event.record(stream)
 
     def _fill(self, st: _Stage, blk: SampleBlock, idx: np.ndarray, shape: BatchShape,
-              pf_rows: np.ndarray, pi_rows: np.ndarray, crit_rows: np.ndarray | None) -> None:
+              pf_rows: np.ndarray, pi_rows: np.ndarray, crit_rows: np.ndarray | None,
+              priv_ally_rows: np.ndarray | None = None) -> None:
         b = len(idx)
         self.tok.collate_block_into(blk, idx, shape, st.arr)
         st.pf[:b] = pf_rows
@@ -433,14 +455,18 @@ class MicroStepper:
         if crit_rows is not None:
             st.arr["crit"][:b] = crit_rows
             st.arr["crit"][b:] = empty_crit(shape.batch - b, self.draw_k)
+        if priv_ally_rows is not None:
+            st.arr["priv_ally"][:b] = priv_ally_rows.astype(np.float32, copy=False)
+            st.arr["priv_ally"][b:] = 0.0
 
     # ------------------------------------------------------------------ one micro-batch
     def run(self, blk: SampleBlock, idx: np.ndarray, pf_rows: np.ndarray, pi_rows: np.ndarray, bucket: int,
-            crit_rows: np.ndarray | None = None) -> None:
+            crit_rows: np.ndarray | None = None, priv_ally_rows: np.ndarray | None = None) -> None:
         """One micro-step over samples ``idx`` of ``blk`` with their training columns ``pf_rows`` (b, NF)
         float32 and ``pi_rows`` (b, 2) int64 (action, kind); gradients accumulate into ``.grad``. A critic
-        learner: ``crit_rows`` (b, 2 + K) int16, the samples' CRIT."""
+        learner: ``crit_rows`` (b, 2 + K) int16, the samples' CRIT. A CTDE learner: ``priv_ally_rows`` (b, 32)."""
         assert (crit_rows is not None) == self.critic, "CRIT rows iff a critic learner"
+        assert (priv_ally_rows is not None) == self.ctde, "priv_ally rows iff a ctde learner"
         nat = self.tok.shape_block(blk, idx)
         shape = self.shape_for(nat, batch_cap(self.cfg, bucket))
         r = self._resources(shape)
@@ -450,7 +476,7 @@ class MicroStepper:
         if not uploaded:
             if st.event is not None:
                 st.event.synchronize()
-            self._fill(st, blk, idx, shape, pf_rows, pi_rows, crit_rows)
+            self._fill(st, blk, idx, shape, pf_rows, pi_rows, crit_rows, priv_ally_rows)
         st.prepared_for = None
         b = len(idx)
         copy_stream = self.copy_stream
@@ -489,6 +515,9 @@ class MicroStepper:
             if self.critic:  # forward_critic: the same trunk outputs plus the tower's (notes/critic/contract.md 2.2)
                 views = {k: v for k, v in r.views.items() if k != "crit"}
                 out = self.fwd_critic(views, r.views["crit"])
+            elif self.ctde:
+                views = {k: v for k, v in r.views.items() if k != "priv_ally"}
+                out = self.fwd_ctde(views, r.views["priv_ally"])
             else:
                 out = self.fwd(views)
             if self.teacher is not None:
@@ -587,6 +616,18 @@ class MicroStepper:
             assert self.critic_acc is not None and cfg.critic is not None
             loss = loss + critic_loss(out, pf[:, C_RWIN], pf[:, C_RPROG], pf[:, C_RSURV], pf[:, C_VALID], den[D_ALL],
                                       cfg.critic.coef, self.critic_acc)
+        if self.ctde:  # 2P CTDE privileged critic loss (detached trunk + public value logits)
+            assert self.ctde_acc is not None and cfg.ctde_critic is not None and self._val_edges is not None
+            has_priv = (r.views["priv_ally"][:, 0] > 0.5).float()
+            ctde_w = pf[:, C_VALID] * has_priv
+            p_tgt_c = hl_gauss_probs(pf[:, C_RET_CTDE], self._val_edges, self._val_vmin, self._val_vmax, self._val_sigma)
+            ce_c = -(p_tgt_c * F.log_softmax(out["ctde_value_logits"], dim=-1)).sum(-1)
+            loss_ctde = (ce_c * ctde_w).sum() / den[D_CTDE]
+            loss = loss + cfg.ctde_critic.vf_coef * loss_ctde
+            with torch.no_grad():
+                self.ctde_acc[0] += loss_ctde.detach()
+                self.ctde_acc[1] += ((out["ctde_value"] - out["value"]).abs() * ctde_w).sum().detach()
+                self.ctde_acc[2] += ctde_w.sum().detach()
         loss.backward()
         with torch.no_grad():
             kl = ((ratio_ref - 1) - log_ratio_ref) * pmf
@@ -629,6 +670,7 @@ class MicroStepper:
             kick0 = None if self.kick_acc is None else self.kick_acc.clone()
             rules0 = None if self.rules_acc is None else self.rules_acc.clone()
             crit0 = None if self.critic_acc is None else self.critic_acc.clone()
+            ctde0 = None if self.ctde_acc is None else self.ctde_acc.clone()
             cur = torch.cuda.current_stream(self.device)
             self._side.wait_stream(cur)
             # The first graph primes cuBLAS/autograd. Later shapes of the
@@ -651,7 +693,9 @@ class MicroStepper:
                     self.rules_acc.copy_(rules0)  # type: ignore[union-attr]
                 if crit0 is not None:
                     self.critic_acc.copy_(crit0)  # type: ignore[union-attr]
-            del grads0, acc0, kl0, kick0, rules0, crit0
+                if ctde0 is not None:
+                    self.ctde_acc.copy_(ctde0)  # type: ignore[union-attr]
+            del grads0, acc0, kl0, kick0, rules0, crit0, ctde0
             if self.compiled:
                 # the eager warm-up's blocks (side-stream cache) are not usable by the graph pool: without this the
                 # compiled learner holds the largest eager micro-step twice (measured: OOM at a 4.5 GB cap)

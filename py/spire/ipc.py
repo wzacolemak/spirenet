@@ -42,6 +42,7 @@ _TEMP_ARRAYS = ("beh_temp",)  # only in blobs of segments that carry a behaviour
 _MAXPROB_ARRAYS = ("beh_max_prob",)  # only in blobs of segments that carry beh_max_prob (state_only filter)
 # only in blobs of segments that carry the critic record (notes/critic/contract.md 3); rewards_c is filled at release
 _CRITIC_ARRAYS = ("values_c", "crit", "bootstrap_c", "rewards_c")
+_CTDE_ARRAYS = ("values_ctde", "priv_ally")
 _PROG_ARRAYS = ("rewards_prog",)  # p12: floor + elite + boss rewards (omitted when None)
 
 
@@ -129,6 +130,10 @@ def encode_segment(seg: Segment) -> tuple[bytes, list[np.ndarray]]:
         assert seg.rewards_c is not None, "a critic segment travels released (with its component rewards)"
         for name in _CRITIC_ARRAYS:
             arrays[name] = np.ascontiguousarray(getattr(seg, name))
+    if seg.values_ctde is not None:
+        assert seg.priv_ally is not None, "a ctde segment must carry priv_ally"
+        for name in _CTDE_ARRAYS:
+            arrays[name] = np.ascontiguousarray(getattr(seg, name))
     if seg.rewards_prog is not None:
         for name in _PROG_ARRAYS:
             arrays[name] = np.ascontiguousarray(getattr(seg, name))
@@ -144,6 +149,8 @@ def encode_segment(seg: Segment) -> tuple[bytes, list[np.ndarray]]:
     head = {"meta": meta,
             "start": seg.start, "end": int(seg.end), "boot_value": seg.bootstrap_value, "has_boot": has_boot,
             "t": [seg.t_first, seg.t_last], "arrays": manifest}
+    if seg.values_ctde is not None:
+        head["boot_ctde"] = float(seg.bootstrap_ctde)
     hj = json.dumps(head, separators=(",", ":")).encode()
     header = _U32.pack(len(hj)) + hj
     header += b"\0" * (_pad(len(header)) - len(header))
@@ -238,6 +245,10 @@ def decode_segment(blob: bytes | bytearray | memoryview) -> Segment:
     if "values_c" in arr:
         for name in _CRITIC_ARRAYS:
             setattr(seg, name, arr[name])
+    if "values_ctde" in arr:
+        for name in _CTDE_ARRAYS:
+            setattr(seg, name, arr[name])
+        seg.bootstrap_ctde = float(head.get("boot_ctde", 0.0))
     if "rewards_prog" in arr:
         for name in _PROG_ARRAYS:
             setattr(seg, name, arr[name])

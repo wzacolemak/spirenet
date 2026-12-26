@@ -46,7 +46,8 @@
   "structured_obs": true,
   "public_inputs_v2": true,
   "calc5_inputs": true,
-  "calc6_inputs": true
+  "calc6_inputs": true,
+  "calc6r6_inputs": true
  },
  "model": {
   "preset": "19m",
@@ -69,10 +70,17 @@
   "calc5_inputs": true,
   "calc6_inputs": true,
   "macro_obs_v1": true,
+  "macro_pubrun_fix_v1": true,
   "crystal_mech_v2": true,
   "ironclad_control_v1": true,
   "ironclad_control_v2": true,
-  "ally_coop_v1": true
+  "ally_coop_v1": true,
+  "draw_top_select_v1": true,
+  "dominated_and_power_first_v1": true,
+  "enchant_select_v1": true,
+  "pile_forecast_v2": true,
+  "calc6r6_inputs_v1": true,
+  "ctde_critic_v1": true
  },
  "ppo": {
   "epochs": 1,
@@ -161,6 +169,16 @@
   "floors_scale": 50.0,
   "lr": 1.5e-05,
   "ally_coop_v1_lr_mult": 8.0,
+  "specialist_v2_lr_mult": 5.0,
+  "ctde_critic": {
+   "vf_coef": 0.5,
+   "lr_mult": 10.0,
+   "warmup_updates": 20,
+   "ramp_updates": 30,
+   "max_beta": 0.75,
+   "ev_guard_margin": 0.02,
+   "distill_public_value": true
+  },
   "lr_schedule": "constant",
   "warmup_updates": 0,
   "total_updates": 0,
@@ -307,7 +325,7 @@
   "max_inflight": 2,
   "report_interval": 5.0,
   "weight_poll_interval": 0.5,
-  "reset_flags": 134216475,
+  "reset_flags": 268434203,
   "max_episode_decisions": 30000,
   "pile_cap": 600,
   "pile_cap_exclude_exhaust": true,

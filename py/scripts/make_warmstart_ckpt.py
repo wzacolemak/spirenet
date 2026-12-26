@@ -45,6 +45,23 @@ def _extend_plan_rows(state: dict[str, torch.Tensor], target_sd: dict[str, torch
     return notes
 
 
+def _extend_relic_mech_cols(state: dict[str, torch.Tensor], target_sd: dict[str, torch.Tensor]) -> list[str]:
+    notes: list[str] = []
+    for k in ("relic_mech.global_in.weight", "relic_mech.global_post.weight"):
+        if k not in state or k not in target_sd:
+            continue
+        src = state[k]
+        dst = target_sd[k]
+        if src.shape == dst.shape:
+            continue
+        if src.ndim == 2 and dst.ndim == 2 and src.shape[0] == dst.shape[0] and dst.shape[1] > src.shape[1]:
+            merged = torch.zeros_like(dst)
+            merged[:, : src.shape[1]].copy_(src.to(dtype=dst.dtype))
+            state[k] = merged
+            notes.append(f"extended {k}: {tuple(src.shape)} -> {tuple(dst.shape)}")
+    return notes
+
+
 def _build_empty_optimizer_state(net: SpireNet, cfg: Any) -> dict[str, Any]:
     ppo = cfg.ppo
     if ppo.critic is not None:
@@ -57,9 +74,11 @@ def _build_empty_optimizer_state(net: SpireNet, cfg: Any) -> dict[str, Any]:
             crystal_mech_lr_mult=ppo.crystal_mech_lr_mult,
             class_deck_mech_lr_mult=ppo.class_deck_mech_lr_mult,
             ally_coop_v1_lr_mult=ppo.ally_coop_v1_lr_mult,
+            specialist_v2_lr_mult=ppo.specialist_v2_lr_mult,
         )
     else:
         plan_lr_mult = ppo.plans.plan_lr_mult if ppo.plans.on else 1.0
+        ctde_lr_mult = ppo.ctde_critic.lr_mult if ppo.ctde_critic is not None else 1.0
         groups = _param_groups(
             net,
             ppo.weight_decay,
@@ -69,6 +88,8 @@ def _build_empty_optimizer_state(net: SpireNet, cfg: Any) -> dict[str, Any]:
             crystal_mech_lr_mult=ppo.crystal_mech_lr_mult,
             class_deck_mech_lr_mult=ppo.class_deck_mech_lr_mult,
             ally_coop_v1_lr_mult=ppo.ally_coop_v1_lr_mult,
+            specialist_v2_lr_mult=ppo.specialist_v2_lr_mult,
+            ctde_critic_lr_mult=ctde_lr_mult,
         )
     opt = torch.optim.AdamW(groups, lr=ppo.lr, betas=ppo.betas, eps=ppo.adam_eps, fused=False)
     for g in opt.param_groups:
@@ -107,11 +128,23 @@ def main() -> int:
     net = SpireNet(tok.layout, mcfg, catalog)
     target_sd = net.state_dict()
 
-    ext_notes = _extend_plan_rows(ema_in, target_sd)
+    ext_notes = _extend_plan_rows(ema_in, target_sd) + _extend_relic_mech_cols(ema_in, target_sd)
     if model_in is not ema_in:
         _extend_plan_rows(model_in, target_sd)
+        _extend_relic_mech_cols(model_in, target_sd)
 
-    allowed_new_prefixes = ("silent_shiv_v1.", "synergy_draft_v1.", "ally_coop_v1.")
+    allowed_new_prefixes = (
+        "silent_shiv_v1.",
+        "synergy_draft_v1.",
+        "ally_coop_v1.",
+        "draw_top_select_v1.",
+        "dominated_and_power_first_v1.",
+        "enchant_select_v1.",
+        "pile_forecast_v2.",
+        "macro_obs_v1.pubrun_fix_v1.",
+        "calc6r6_inputs_v1.",
+        "ctde_critic_v1.",
+    )
     merged_model: dict[str, torch.Tensor] = {}
     merged_ema: dict[str, torch.Tensor] = {}
     missing: list[str] = []

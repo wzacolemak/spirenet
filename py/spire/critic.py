@@ -255,6 +255,8 @@ def optimizer_groups(
     draw_top_select_v1_lr_mult: float = 1.0,
     enchant_select_v1_lr_mult: float = 1.0,
     dominated_and_power_first_v1_lr_mult: float = 5.0,
+    specialist_v2_lr_mult: float = 1.0,
+    ctde_critic_lr_mult: float = 1.0,
     depth_blocks_start: int = 0,
     depth_blocks_lr_mult: float = 1.0,
 ) -> list[dict[str, Any]]:
@@ -395,6 +397,20 @@ def optimizer_groups(
     assert pile_forecast_v2_lr_mult in (1.0, 5.0) or bool(pf2), (
         f"ppo.pile_forecast_v2_lr_mult={pile_forecast_v2_lr_mult} requires model.pile_forecast_v2 = True"
     )
+    assert ctde_critic_lr_mult == 1.0, "CriticTower and ctde_critic_v1 are mutually exclusive"
+    if specialist_v2_lr_mult != 1.0:
+        if calc6r6_inputs_v1_lr_mult == 1.0 and c6r6:
+            calc6r6_inputs_v1_lr_mult = specialist_v2_lr_mult
+        if macro_pubrun_fix_v1_lr_mult == 1.0 and mpf1:
+            macro_pubrun_fix_v1_lr_mult = specialist_v2_lr_mult
+        if draw_top_select_v1_lr_mult == 1.0 and dts1:
+            draw_top_select_v1_lr_mult = specialist_v2_lr_mult
+        if enchant_select_v1_lr_mult == 1.0 and es1:
+            enchant_select_v1_lr_mult = specialist_v2_lr_mult
+        if dominated_and_power_first_v1_lr_mult in (1.0, 5.0) and dp1:
+            dominated_and_power_first_v1_lr_mult = specialist_v2_lr_mult
+        if pile_forecast_v2_lr_mult in (1.0, 5.0) and pf2:
+            pile_forecast_v2_lr_mult = specialist_v2_lr_mult
     assert depth_blocks_start == 0 or bool(db), (
         f"ppo.depth_blocks_start={depth_blocks_start} matched no blocks.{{i}}.* parameters"
     )

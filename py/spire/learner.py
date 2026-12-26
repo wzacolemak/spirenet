@@ -52,6 +52,7 @@ from .advice import advice_metrics, advice_offset, habit_metrics, habit_offset, 
 from . import critic as critic_mod
 from .critic import CriticPPOConfig
 from .critic_migration import migrate_critic_optimizer, migrate_critic_weights, tower_init_state
+from .ctde_critic_v1 import CtdeCriticPPOConfig
 from .distributions import (DEFAULT_POTION_EXPLORATION_ROOMS, batch_choice_keys, batch_potion_mask,
                             choice_uniform_probs, exploration_table, kind_coefficients, legal_uniform_log_probs,
                             potion_eligible_mask, potion_mix_log_probs, resolve_room_ids, uniform_cross_entropy)
@@ -75,7 +76,17 @@ from . import rules as rules_mod
 from .rules import N_RULES_ACC, RulesConfig, teach_loss
 from .replica import Replica, normalize_replica_devices
 from .tokenize import CYCLE_BAN_SLOTS, Ent, SampleBlock, Tokenizer
-from .trainstep import C_ADV, C_HPM, C_POL, C_POTEPS, C_VALW, C_WINM, NF, NF_CRITIC, PF_COLS, MicroStepper, bucket_micros, critic_loss, ema_weight
+from .trainstep import (C_ADV, C_HPM, C_POL, C_POTEPS, C_RET_CTDE, C_VALW, C_WINM, NF, NF_CRITIC, NF_CTDE, PF_COLS,
+                        MicroStepper, bucket_micros, critic_loss, ema_weight)
+
+SPECIALIST_V2_PREFIXES: tuple[str, ...] = (
+    "draw_top_select_v1.",
+    "dominated_and_power_first_v1.",
+    "enchant_select_v1.",
+    "pile_forecast_v2.",
+    "macro_obs_v1.pubrun_fix_v1.",
+    "calc6r6_inputs_v1.",
+)
 
 Batch = Mapping[str, Tensor]
 SizeFn = Callable[[Any], int]
@@ -195,6 +206,10 @@ class PPOConfig:
     class_deck_mech_lr_mult: float = 1.0
     # Dedicated LR multiplier for zero-init AllyCoopV1Module parameters (1.0 = default, omitted from config dicts)
     ally_coop_v1_lr_mult: float = 1.0
+    # Dedicated LR multiplier for Part A all-character zero-init specialist modules
+    specialist_v2_lr_mult: float = 1.0
+    # 2P CTDE Privileged Critic config (None = off, omitted from config dicts)
+    ctde_critic: CtdeCriticPPOConfig | None = None
 
     def __post_init__(self) -> None:
         assert self.kl_lr_target is None or (math.isfinite(self.kl_lr_target) and self.kl_lr_target > 0), \
@@ -212,6 +227,10 @@ class PPOConfig:
         check_temperature(self.combat_temperature, self.advice, self.taste.on, self.decoupled_clip_anchor)
         if isinstance(self.critic, Mapping):  # PPOConfig(**saved) of a checkpoint / config round trip
             object.__setattr__(self, "critic", CriticPPOConfig(**{**self.critic, "coef": tuple(self.critic["coef"])}))
+        if isinstance(self.ctde_critic, Mapping):
+            object.__setattr__(self, "ctde_critic", CtdeCriticPPOConfig(**self.ctde_critic))
+        assert not (self.critic is not None and self.ctde_critic is not None), \
+            "ppo.critic and ppo.ctde_critic are mutually exclusive"
         if isinstance(self.plans, Mapping):
             object.__setattr__(self, "plans", PlanConfig(**self.plans))
         assert not (self.taste.on and self.plans.commit_on), \
@@ -282,6 +301,8 @@ class PPOConfig:
             f"class_deck_mech_lr_mult {self.class_deck_mech_lr_mult}: must be finite > 0"
         assert math.isfinite(self.ally_coop_v1_lr_mult) and self.ally_coop_v1_lr_mult > 0.0, \
             f"ally_coop_v1_lr_mult {self.ally_coop_v1_lr_mult}: must be finite > 0"
+        assert math.isfinite(self.specialist_v2_lr_mult) and self.specialist_v2_lr_mult > 0.0, \
+            f"specialist_v2_lr_mult {self.specialist_v2_lr_mult}: must be finite > 0"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -313,6 +334,10 @@ class PPOConfig:
             del d["class_deck_mech_lr_mult"]
         if self.ally_coop_v1_lr_mult == 1.0:
             del d["ally_coop_v1_lr_mult"]
+        if self.specialist_v2_lr_mult == 1.0:
+            del d["specialist_v2_lr_mult"]
+        if self.ctde_critic is None:
+            del d["ctde_critic"]
         for k, v in _EXIT_CONFIG_DEFAULTS:
             if d[k] == v:
                 del d[k]
@@ -550,6 +575,8 @@ def _param_groups(
     crystal_mech_lr_mult: float = 1.0,
     class_deck_mech_lr_mult: float = 1.0,
     ally_coop_v1_lr_mult: float = 1.0,
+    specialist_v2_lr_mult: float = 1.0,
+    ctde_critic_lr_mult: float = 1.0,
     *,
     split_plan: bool | None = None,
 ) -> list[dict[str, Any]]:
@@ -575,6 +602,10 @@ def _param_groups(
     cdm_other: list[nn.Parameter] = []
     ac1_decay: list[nn.Parameter] = []
     ac1_other: list[nn.Parameter] = []
+    sv2_decay: list[nn.Parameter] = []
+    sv2_other: list[nn.Parameter] = []
+    ctde_decay: list[nn.Parameter] = []
+    ctde_other: list[nn.Parameter] = []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
@@ -603,6 +634,16 @@ def _param_groups(
                 ac1_other.append(p)
             else:
                 ac1_decay.append(p)
+        elif name.startswith(SPECIALIST_V2_PREFIXES):
+            if p.ndim < 2 or id(p) in no_decay:
+                sv2_other.append(p)
+            else:
+                sv2_decay.append(p)
+        elif name.startswith("ctde_critic_v1."):
+            if p.ndim < 2 or id(p) in no_decay:
+                ctde_other.append(p)
+            else:
+                ctde_decay.append(p)
         elif do_split_plan and name in plan_set:
             plan_p.append(p)
         elif p.ndim < 2 or id(p) in no_decay:
@@ -621,6 +662,10 @@ def _param_groups(
         f"ppo.class_deck_mech_lr_mult={class_deck_mech_lr_mult} requires model.class_deck_mech = True"
     assert ally_coop_v1_lr_mult == 1.0 or bool(ac1_decay or ac1_other), \
         f"ppo.ally_coop_v1_lr_mult={ally_coop_v1_lr_mult} requires model.ally_coop_v1 = True"
+    assert specialist_v2_lr_mult == 1.0 or bool(sv2_decay or sv2_other), \
+        f"ppo.specialist_v2_lr_mult={specialist_v2_lr_mult} requires a Part A specialist module"
+    assert ctde_critic_lr_mult == 1.0 or bool(ctde_decay or ctde_other), \
+        f"ctde_critic_lr_mult={ctde_critic_lr_mult} requires model.ctde_critic_v1 = True"
     groups: list[dict[str, Any]] = [
         {"params": decay, "weight_decay": weight_decay},
         {"params": other, "weight_decay": 0.0},
@@ -676,6 +721,26 @@ def _param_groups(
         groups.append({
             "params": ac1_other, "weight_decay": 0.0,
             "lr_mult": float(ally_coop_v1_lr_mult), "ally_coop_v1": True,
+        })
+    if sv2_decay:
+        groups.append({
+            "params": sv2_decay, "weight_decay": weight_decay,
+            "lr_mult": float(specialist_v2_lr_mult), "specialist_v2": True,
+        })
+    if sv2_other:
+        groups.append({
+            "params": sv2_other, "weight_decay": 0.0,
+            "lr_mult": float(specialist_v2_lr_mult), "specialist_v2": True,
+        })
+    if ctde_decay:
+        groups.append({
+            "params": ctde_decay, "weight_decay": weight_decay,
+            "lr_mult": float(ctde_critic_lr_mult), "ctde_critic": True,
+        })
+    if ctde_other:
+        groups.append({
+            "params": ctde_other, "weight_decay": 0.0,
+            "lr_mult": float(ctde_critic_lr_mult), "ctde_critic": True,
         })
     return [g for g in groups if g["params"]]
 
@@ -888,6 +953,9 @@ class Learner:
         # the critic tower (notes/critic/contract.md 4.3): its own AdamW groups (lr ppo.critic.lr, constant, no KL
         # brake), its own gradient clip; the trunk's groups are those of a network without the tower
         self.critic_cfg = cfg.critic
+        self.ctde_cfg = cfg.ctde_critic
+        assert (cfg.ctde_critic is not None) == (getattr(model, "ctde_critic_v1", None) is not None), \
+            "ppo.ctde_critic and model.ctde_critic_v1 come together"
         if cfg.critic is not None:
             assert isinstance(model, SpireNet) and model.critic is not None, "ppo.critic needs model.critic"
             groups = critic_mod.optimizer_groups(
@@ -897,10 +965,12 @@ class Learner:
                 crystal_mech_lr_mult=cfg.crystal_mech_lr_mult,
                 class_deck_mech_lr_mult=cfg.class_deck_mech_lr_mult,
                 ally_coop_v1_lr_mult=cfg.ally_coop_v1_lr_mult,
+                specialist_v2_lr_mult=cfg.specialist_v2_lr_mult,
             )
         else:
             assert getattr(model, "critic", None) is None, "model.critic needs ppo.critic"
             plan_lr_mult = cfg.plans.plan_lr_mult if cfg.plans.on else 1.0
+            ctde_lr_mult = cfg.ctde_critic.lr_mult if cfg.ctde_critic is not None else 1.0
             groups = _param_groups(
                 self.model, cfg.weight_decay, plan_lr_mult=plan_lr_mult,
                 public_inputs_v2_lr_mult=cfg.public_inputs_v2_lr_mult,
@@ -908,6 +978,8 @@ class Learner:
                 crystal_mech_lr_mult=cfg.crystal_mech_lr_mult,
                 class_deck_mech_lr_mult=cfg.class_deck_mech_lr_mult,
                 ally_coop_v1_lr_mult=cfg.ally_coop_v1_lr_mult,
+                specialist_v2_lr_mult=cfg.specialist_v2_lr_mult,
+                ctde_critic_lr_mult=ctde_lr_mult,
             )
         self.opt = torch.optim.AdamW(groups, lr=cfg.lr, betas=cfg.betas, eps=cfg.adam_eps, fused=cuda)
         for g in self.opt.param_groups:
@@ -952,9 +1024,10 @@ class Learner:
         self._plan_teach_released_at: int | None = None
         self._tempered = False  # this iteration has steps with a behaviour temperature != 1 (spire.temperature)
         self.ema_steps = 0  # EMA updates so far (warm-up: decay_t = min(decay, (1 + t) / (10 + t)))
-        # the trunk's parameters (clipped together, as in a network without the tower) and the tower's
-        self._params = [p for g in self.opt.param_groups if not g.get("critic") for p in g["params"]]
+        # the trunk's parameters (clipped together, as in a network without the tower), the tower's, and CTDE's
+        self._params = [p for g in self.opt.param_groups if not g.get("critic") and not g.get("ctde_critic") for p in g["params"]]
         self._cparams = [p for g in self.opt.param_groups if g.get("critic") for p in g["params"]]
+        self._ctde_params = [p for g in self.opt.param_groups if g.get("ctde_critic") for p in g["params"]]
         # critic state (notes/critic/contract.md 5): the update at which the tower began (its warm-up counts from
         # there), the update of the switch (None = not yet), the last switch_window updates' switch statistics, the
         # device sums of the critic losses
@@ -963,6 +1036,8 @@ class Learner:
         self._switch_window: list[list[float]] = []
         self._beta = 0.0
         self._critic_acc = torch.zeros(3, device=self.device) if cfg.critic is not None else None
+        self._ctde_start_update: int | None = None
+        self._ctde_acc = torch.zeros(3, device=self.device) if cfg.ctde_critic is not None else None
         # kickstart (spire.kickstart): student updates since it began (checkpoint counter), the update that first saw
         # the release file (phase 1 with fade_updates; None = not yet), the teacher while it is evaluated, this update's
         # coefficients and the device sums (spire.kickstart.N_ACC) of the metrics; phase 0 = distillation only
@@ -990,20 +1065,20 @@ class Learner:
         self._rules_acc = torch.zeros(N_RULES_ACC, device=self.device) if rules_on else None
         self.stepper: MicroStepper | None = None
         if fast and cuda and isinstance(tokenizer, Tokenizer):
-            for p in self._params + self._cparams:  # persistent gradient buffers (the graphs hold their addresses)
+            for p in self._params + self._cparams + self._ctde_params:  # persistent gradient buffers (the graphs hold their addresses)
                 p.grad = torch.zeros_like(p)
             self._facc = _Accum(self.device)
             self.stepper = MicroStepper(self.model, tokenizer, cfg, self.device, self._facc, graphs=graphs,
                                         autocast=self.autocast, compile_model=compile_model, teacher=self.teacher,
                                         kick_acc=self._kick_acc, rules_coef=self._rules_coef_dev,
                                         rules_acc=self._rules_acc, critic_acc=self._critic_acc,
-                                        ipw_value=self._ipw_value)
+                                        ipw_value=self._ipw_value, ctde_acc=self._ctde_acc)
         self.replica: Replica | None = None
         rdevs = normalize_replica_devices(replica_device)
         if rdevs:
             assert self.stepper is not None, "learner.replica_device needs the fast path (CUDA, an entity tokenizer)"
             assert graphs, "learner.replica_device needs CUDA graphs"
-            assert cfg.critic is None, "learner.replica_device refuses the critic"
+            assert cfg.critic is None and cfg.ctde_critic is None, "learner.replica_device refuses the critic"
             devs = [torch.device(d) for d in rdevs]
             accs = [_Accum(d) for d in devs]
             self.replica = Replica(self.model, tokenizer, cfg, devs, accs, graphs=graphs,  # type: ignore[arg-type]
@@ -1031,13 +1106,18 @@ class Learner:
 
     # ------------------------------------------------------------------ forward helpers
     def _forward(self, model: nn.Module, samples: Sequence[Any], teacher: nn.Module | None = None,
-                 crit: np.ndarray | None = None) -> dict[str, Tensor]:
+                 crit: np.ndarray | None = None, priv_ally: np.ndarray | None = None) -> dict[str, Tensor]:
         """``teacher``: also its logits / value on the same collated batch (``teacher_logits`` / ``teacher_value``);
-        ``crit`` (the samples' CRIT rows): ``forward_critic`` instead of ``forward`` (``vc``, ``win_logit_c``)."""
+        ``crit`` (the samples' CRIT rows): ``forward_critic`` instead of ``forward`` (``vc``, ``win_logit_c``);
+        ``priv_ally`` (CTDE rows): ``forward_ctde`` instead of ``forward``."""
         batch = {k: v.to(self.device, non_blocking=True) for k, v in self.tokenizer.collate(samples).items()}
         with torch.autocast(self.device.type, dtype=self.autocast_dtype, enabled=self.autocast):
-            out = model(batch) if crit is None else \
-                model.forward_critic(batch, torch.as_tensor(crit, device=self.device))  # type: ignore[operator]
+            if crit is not None:
+                out = model.forward_critic(batch, torch.as_tensor(crit, device=self.device))  # type: ignore[operator]
+            elif priv_ally is not None:
+                out = model.forward_ctde(batch, torch.as_tensor(priv_ally, device=self.device, dtype=torch.float32))  # type: ignore[operator]
+            else:
+                out = model(batch)
             if teacher is not None:
                 with torch.no_grad():
                     t_out = teacher(batch)
@@ -1180,6 +1260,7 @@ class Learner:
         wall = time.time()
         n = len(rb)
         crit_stats = self._critic_mix(prepared.critic) if prepared.critic is not None else None
+        ctde_stats = self._ctde_mix(rb) if cfg.ctde_critic is not None else None
         self._set_tempered(prepared.tempered)
         temps = prepared.temps
         lr = lr_at(cfg, self.updates)
@@ -1216,9 +1297,11 @@ class Learner:
                 self.replica.begin(self._tempered, self._rules_coef if self.rules_mode != "mask" else None,
                                    self._kick_coef if cfg.kickstart.on else None)
             assert prepared.cols is not None and prepared.buckets is not None
-            # the critic's beta > 0 changed the advantages (and the public target): the columns again, on the mixed rb
+            # the critic's or CTDE's beta > 0 changed the advantages (and public target): rebuild columns on mixed rb
             pf, pi, masks = (self._columns(rb, reference, plan_bonus=actual_pb, blk=blk)
-                             if crit_stats is not None and self._beta > 0.0 else prepared.cols)
+                             if (crit_stats is not None and self._beta > 0.0)
+                             or (ctde_stats is not None and ctde_stats["beta_eff"] > 0.0)
+                             else prepared.cols)
             if crit_stats is None and self._plan_teach and prepared.plan_teach_bonus != actual_pb:
                 adv = self._policy_advantages(rb, actual_pb)
                 pol_base = masks["pol"]
@@ -1251,7 +1334,8 @@ class Learner:
                 parts = np.array_split(rows[self.rng.permutation(n_kept)], n_mb)
                 for j, mb in enumerate(parts):
                     ahead = parts[j + 1] if j + 1 < n_mb else None
-                    completed = self._minibatch_fast(blk, mb, buckets, pf, pi, masks, stats, epoch, rb.crit, ahead)
+                    completed = self._minibatch_fast(blk, mb, buckets, pf, pi, masks, stats, epoch, rb.crit, ahead,
+                                                     None if cfg.ctde_critic is None else rb.priv_ally)
                     if completed is not None:
                         early_stop = True
                         epochs_done = epoch + (j + completed) / n_mb
@@ -1272,13 +1356,17 @@ class Learner:
             # a critic learner: the tower's targets (steps, 3) = RET_WIN (clamped to [0, 1]), RET_PROG, RET_SURV
             ret_c = (None if cfg.critic is None else
                      torch.as_tensor(self._critic_targets(rb)).to(self.device, torch.float32))
+            ret_ctde = (None if cfg.ctde_critic is None else
+                        torch.as_tensor(rb.ret_ctde).to(self.device, torch.float32))
+            priv_ally_np = None if cfg.ctde_critic is None else np.asarray(rb.priv_ally, dtype=np.float32)
             sizes = prepared.sizes
             stats = _Accum(self.device)
             t_prep = time.perf_counter()
             for epoch in range(cfg.epochs):
                 parts = np.array_split(rows[self.rng.permutation(n_kept)], n_mb)
                 for j, mb in enumerate(parts):
-                    kl = self._minibatch(rb.samples, mb, sizes, tens, stats, epoch, rb.crit, ret_c)
+                    kl = self._minibatch(rb.samples, mb, sizes, tens, stats, epoch, rb.crit, ret_c,
+                                         priv_ally_np, ret_ctde)
                     if not self.distil and cfg.target_kl is not None and kl > cfg.target_kl:
                         early_stop = True
                         epochs_done = epoch + (j + 1) / n_mb
@@ -1303,6 +1391,8 @@ class Learner:
             metrics["rules"] = rules_mod.row_metrics(self.rules_mode, self._rules_coef, self._rules_acc.tolist())
         if crit_stats is not None:
             metrics["critic"] = self._critic_end(crit_stats, stats)
+        if ctde_stats is not None:
+            metrics["ctde_critic"] = self._ctde_end(ctde_stats, stats, lr)
         metrics.update(self._batch_metrics(rb))
         if conf is not None:
             kinds, counts = np.unique(rb.kinds, return_counts=True)
@@ -1386,6 +1476,8 @@ class Learner:
             metrics["class_deck_mech_lr"] = float(lr * cfg.class_deck_mech_lr_mult)
         if cfg.ally_coop_v1_lr_mult != 1.0:
             metrics["ally_coop_v1_lr"] = float(lr * cfg.ally_coop_v1_lr_mult)
+        if cfg.specialist_v2_lr_mult != 1.0:
+            metrics["specialist_v2_lr"] = float(lr * cfg.specialist_v2_lr_mult)
         return metrics
 
     def _confident_val_weights(self, rb: RolloutBatch, conf: np.ndarray) -> np.ndarray:
@@ -1684,7 +1776,8 @@ class Learner:
             a = adv[pol]
             adv = (adv - a.mean()) / (a.std() + 1e-8)
         n = len(rb)
-        pf = np.empty((n, NF if cfg.critic is None else NF_CRITIC), np.float32)
+        pf = np.empty((n, NF_CTDE if cfg.ctde_critic is not None else (NF_CRITIC if cfg.critic is not None else NF)),
+                      np.float32)
         col = PF_COLS.index
         pf[:, col("logp_b")] = rb.logp
         pf[:, col("logp_ref")] = rb.logp if reference is None else reference
@@ -1713,12 +1806,16 @@ class Learner:
         pf[:, col("val_w")] = 1.0
         if cfg.critic is not None:  # the tower's targets (CRITIC_PF_COLS, after PF_COLS)
             pf[:, NF:NF_CRITIC] = self._critic_targets(rb)
+        if cfg.ctde_critic is not None:
+            assert rb.ret_ctde is not None, "ctde_critic requires RolloutBatch.ret_ctde"
+            pf[:, C_RET_CTDE] = rb.ret_ctde
         pi = np.stack([rb.actions.astype(np.int64), rb.kinds.astype(np.int64)], 1)
         return pf, pi, {"pol": pol, "win": rb.win_mask.astype(bool), "hp": rb.hp_mask.astype(bool)}
 
     def _minibatch_fast(self, blk: SampleBlock, mb: np.ndarray, buckets: np.ndarray, pf: np.ndarray,
                         pi: np.ndarray, masks: dict[str, np.ndarray], acc: "_Accum", epoch: int,
-                        crit: np.ndarray | None = None, ahead: np.ndarray | None = None) -> int | None:
+                        crit: np.ndarray | None = None, ahead: np.ndarray | None = None,
+                        priv_ally: np.ndarray | None = None) -> int | None:
         """On early stop, return 0 if the preceding minibatch stopped or 1 if this one did."""
         cfg = self.cfg
         st = self.stepper
@@ -1742,15 +1839,16 @@ class Learner:
                     old_split = (rep.micro.copy(), rep.load.copy())
         n_pol = float(max(1, int(masks["pol"][mb].sum())))
         v_scale = 1.0 / self.ret_moments.var if cfg.normalize_returns else 1.0
+        ctde_den = float(max(1, int((priv_ally[mb, 0] > 0.5).sum()))) if priv_ally is not None else 1.0
         if "val_w" in masks:
             win_den = float(max(1.0, float(masks["win_w"][mb].sum())))
             hp_den = float(max(1.0, float(masks["hp_w"][mb].sum())))
             val_w_den = float(max(1.0, float(masks["val_w"][mb].sum())))
-            den = (n_pol, win_den, win_den, hp_den, float(len(mb)), v_scale, epoch == 0, val_w_den)
+            den = (n_pol, win_den, win_den, hp_den, float(len(mb)), v_scale, epoch == 0, val_w_den, ctde_den)
         else:
             win = float(max(1, int(masks["win"][mb].sum())))
             den = (n_pol, win, win, float(max(1, int(masks["hp"][mb].sum()))), float(len(mb)),
-                   v_scale, epoch == 0, float(len(mb)))
+                   v_scale, epoch == 0, float(len(mb)), ctde_den)
         st.set_den(*den)
         st.mb_kl.zero_()
         if getattr(st, "next_micros", None) is not None and st.next_micros[0] is mb:
@@ -1758,7 +1856,7 @@ class Learner:
             st.next_micros = None
         else:
             micros = bucket_micros(mb, buckets, cfg)
-        pipeline = (self.device.type == "cuda" and st.graphs and crit is None
+        pipeline = (self.device.type == "cuda" and st.graphs and crit is None and priv_ally is None
                     and not cfg.kickstart.on and not st.shared_input)
         if pipeline and st.copy_stream is None:
             st.copy_stream = torch.cuda.Stream(device=st.device)
@@ -1768,10 +1866,12 @@ class Learner:
             rep.set_den(*den)
         if rep is None:
             for bucket, idx in micros:
-                if crit is None:
-                    st.run(blk, idx, pf[idx], pi[idx], bucket)
-                else:
+                if crit is not None:
                     st.run(blk, idx, pf[idx], pi[idx], bucket, crit[idx])
+                elif priv_ally is not None:
+                    st.run(blk, idx, pf[idx], pi[idx], bucket, None, priv_ally[idx])
+                else:
+                    st.run(blk, idx, pf[idx], pi[idx], bucket)
                 acc.micro += 1
                 acc.samples += len(idx)
         else:
@@ -1818,6 +1918,9 @@ class Learner:
             found = torch.maximum(found, (~torch.isfinite(gn_c)).to(torch.float32).reshape(()))
             with torch.no_grad():
                 acc.critic_gn += torch.where(torch.isfinite(gn_c), gn_c, torch.zeros_like(gn_c)).reshape(())
+        if self._ctde_params:  # CTDE privileged critic: independent clip so it never distorts trunk clipping
+            gn_ctde = torch.nn.utils.clip_grad_norm_(self._ctde_params, cfg.grad_clip)
+            found = torch.maximum(found, (~torch.isfinite(gn_ctde)).to(torch.float32).reshape(()))
         self._minibatch_lr(mb_kl / n_pol, acc)
         self.opt.found_inf = found  # type: ignore[attr-defined]  # fused AdamW skips the step on the device
         try:
@@ -2141,11 +2244,77 @@ class Learner:
             **cols,
         )
 
+    def _ctde_mix(self, rb: RolloutBatch) -> dict[str, Any]:
+        """Warmup + EV-guarded advantage (and optional public return) blend for 2P CTDE privileged critic."""
+        c = self.ctde_cfg
+        assert c is not None and self._ctde_acc is not None
+        assert rb.values_ctde is not None and rb.priv_ally is not None
+        assert rb.adv_ctde is not None and rb.ret_ctde is not None
+        if self._ctde_start_update is None:
+            self._ctde_start_update = self.updates
+        self._ctde_acc.zero_()
+        has_priv = rb.priv_ally[:, 0] > 0.5
+        n_priv = int(has_priv.sum())
+        priv_share = float(n_priv) / max(1.0, float(len(rb)))
+        if n_priv >= 2:
+            ev_pub = explained_variance(rb.values[has_priv], rb.returns[has_priv])
+            ev_ctde = explained_variance(rb.values_ctde[has_priv], rb.ret_ctde[has_priv])
+        else:
+            ev_pub = explained_variance(rb.values, rb.returns)
+            ev_ctde = explained_variance(rb.values_ctde, rb.ret_ctde)
+        elapsed = self.updates - self._ctde_start_update
+        beta_sched = c.beta_for_elapsed(elapsed)
+        ev_guarded = False
+        beta_eff = beta_sched
+        if beta_sched > 0.0 and n_priv >= 64 and math.isfinite(ev_pub) and math.isfinite(ev_ctde):
+            if ev_ctde < ev_pub - c.ev_guard_margin:
+                beta_eff = 0.0
+                ev_guarded = True
+        if beta_eff > 0.0 and n_priv > 0:
+            rb.advantages = np.where(
+                has_priv,
+                ((1.0 - beta_eff) * rb.advantages.astype(np.float64) + beta_eff * rb.adv_ctde.astype(np.float64)).astype(np.float32),
+                rb.advantages,
+            )
+            if c.distill_public_value:
+                rb.returns = np.where(
+                    has_priv,
+                    ((1.0 - beta_eff) * rb.returns.astype(np.float64) + beta_eff * rb.ret_ctde.astype(np.float64)).astype(np.float32),
+                    rb.returns,
+                )
+        return {
+            "beta_sched": float(beta_sched),
+            "beta_eff": float(beta_eff),
+            "ev_pub": float(ev_pub),
+            "ev_ctde": float(ev_ctde),
+            "ev_gain": float(ev_ctde - ev_pub) if (math.isfinite(ev_pub) and math.isfinite(ev_ctde)) else 0.0,
+            "priv_share": float(priv_share),
+            "ev_guarded": bool(ev_guarded),
+            "start_update": int(self._ctde_start_update),
+        }
+
+    def _ctde_end(self, st: dict[str, Any], acc: "_Accum", lr: float) -> dict[str, Any]:
+        c = self.ctde_cfg
+        assert c is not None and self._ctde_acc is not None
+        loss_sum, diff_sum, n_w = (float(x) for x in self._ctde_acc.tolist())
+        mbs = max(1, acc.minibatches)
+        self._ctde_acc.zero_()
+        return {
+            **st,
+            "loss": loss_sum / mbs,
+            "val_diff_abs": diff_sum / max(1.0, n_w),
+            "ctde_lr": float(lr * c.lr_mult),
+        }
+
     def _minibatch(self, samples: list[Any], mb: np.ndarray, sizes: np.ndarray | None, T: _Tensors,
-                   acc: "_Accum", epoch: int, crit: np.ndarray | None = None, ret_c: Tensor | None = None) -> float:
-        """``crit`` / ``ret_c`` (a critic learner): the iteration's CRIT rows and the tower's targets (steps, 3)."""
+                   acc: "_Accum", epoch: int, crit: np.ndarray | None = None, ret_c: Tensor | None = None,
+                   priv_ally: np.ndarray | None = None, ret_ctde: Tensor | None = None) -> float:
+        """``crit`` / ``ret_c`` (a critic learner): the iteration's CRIT rows and the tower's targets (steps, 3).
+        ``priv_ally`` / ``ret_ctde`` (a CTDE learner): teammate private vectors and privileged return targets."""
         cfg = self.cfg
         assert (crit is not None) == (cfg.critic is not None) == (ret_c is not None), "CRIT and targets iff critic"
+        assert (priv_ally is not None) == (cfg.ctde_critic is not None) == (ret_ctde is not None), \
+            "priv_ally and ret_ctde iff ctde_critic"
         mb_t = torch.as_tensor(mb, device=self.device)
         if T.val_w is not None:
             w_mb = T.val_w[mb_t]
@@ -2162,6 +2331,8 @@ class Learner:
                    (("pol", T.pol_mask), ("win", T.win_mask), ("floors", T.floors_mask), ("hp", T.hp_mask))}
             den["all"] = float(len(mb))
             den["val"] = den["all"]
+        if priv_ally is not None:
+            den["ctde"] = max(1.0, float((priv_ally[mb, 0] > 0.5).sum()))
         v_scale = 1.0 / self.ret_moments.var if cfg.normalize_returns else 1.0
         self.opt.zero_grad(set_to_none=True)
         kl_sum = torch.zeros((), device=self.device)
@@ -2169,8 +2340,9 @@ class Learner:
         scaled_any = False
         for micro in self._micro_batches(mb, sizes):
             i = torch.as_tensor(micro, device=self.device)
+            pa_micro = None if priv_ally is None else priv_ally[micro]
             out = self._forward(self.model, [samples[k] for k in micro], self.teacher,
-                                None if crit is None else crit[micro])
+                                None if crit is None else crit[micro], pa_micro)
             logits = out["logits"]
             legal = torch.isfinite(logits)
             eps = None if self._exploration is None else self._exploration[T.kinds[i]]
@@ -2258,6 +2430,17 @@ class Learner:
                 rc = ret_c[i]
                 loss = loss + critic_loss(out, rc[:, 0], rc[:, 1], rc[:, 2], torch.ones_like(pmf), den["all"],
                                           cfg.critic.coef, self._critic_acc)
+            if cfg.ctde_critic is not None:
+                assert pa_micro is not None and ret_ctde is not None and self._ctde_acc is not None and self._val_edges is not None
+                has_priv = torch.as_tensor(pa_micro[:, 0] > 0.5, device=self.device, dtype=torch.float32)
+                p_tgt_c = hl_gauss_probs(ret_ctde[i], self._val_edges, self._val_vmin, self._val_vmax, self._val_sigma)
+                ce_c = -(p_tgt_c * F.log_softmax(out["ctde_value_logits"], dim=-1)).sum(-1)
+                loss_ctde = (ce_c * has_priv).sum() / den["ctde"]
+                loss = loss + cfg.ctde_critic.vf_coef * loss_ctde
+                with torch.no_grad():
+                    self._ctde_acc[0] += loss_ctde.detach()
+                    self._ctde_acc[1] += ((out["ctde_value"] - out["value"]).abs() * has_priv).sum().detach()
+                    self._ctde_acc[2] += has_priv.sum().detach()
             if not torch.isfinite(loss):
                 ok = False
                 break
@@ -2285,7 +2468,7 @@ class Learner:
                               base_ent * pmf, base_ent / T.log_legal[i] * pmf)
                 acc.micro += 1
                 acc.samples += len(micro)
-        params = [p for g in self.opt.param_groups if not g.get("critic") for p in g["params"]]
+        params = [p for g in self.opt.param_groups if not g.get("critic") and not g.get("ctde_critic") for p in g["params"]]
         if scaled_any and self.scaler is not None:
             self.scaler.unscale_(self.opt)
         if ok:
@@ -2297,6 +2480,9 @@ class Learner:
             ok = bool(torch.isfinite(gn_c))
             with torch.no_grad():
                 acc.critic_gn += gn_c.reshape(()) if ok else 0.0
+        if ok and self._ctde_params:
+            gn_ctde = torch.nn.utils.clip_grad_norm_(self._ctde_params, cfg.grad_clip)
+            ok = bool(torch.isfinite(gn_ctde))
         if ok:
             self._minibatch_lr(kl_sum / den["pol"], acc)
             if self.scaler is not None:
@@ -2647,6 +2833,8 @@ class Learner:
         if self.critic_cfg is not None:  # the tower's start, the one-way switch and the switch window (contract 5)
             counters["critic"] = {"first_update": self.critic_first, "switched_at": self.switched_at,
                                   "window": [list(r) for r in self._switch_window]}
+        if self.ctde_cfg is not None:
+            counters["ctde_start_update"] = self._ctde_start_update
         if self._shaping_active:  # p12: smooth progress-shaping fade start update
             counters["shaping"] = {"start_update": self.shaping_start_update}
         if self.cfg.plans.hold_on:
@@ -2753,6 +2941,10 @@ class Learner:
             compared = replace(compared, class_deck_mech_lr_mult=self.cfg.class_deck_mech_lr_mult)
         if saved_cfg.ally_coop_v1_lr_mult != self.cfg.ally_coop_v1_lr_mult:
             compared = replace(compared, ally_coop_v1_lr_mult=self.cfg.ally_coop_v1_lr_mult)
+        if saved_cfg.specialist_v2_lr_mult != self.cfg.specialist_v2_lr_mult:
+            compared = replace(compared, specialist_v2_lr_mult=self.cfg.specialist_v2_lr_mult)
+        if saved_cfg.ctde_critic != self.cfg.ctde_critic:
+            compared = replace(compared, ctde_critic=self.cfg.ctde_critic)
         if not allow_config_change and _normalise(compared.to_dict()) != _normalise(self.cfg.to_dict()):
             raise ValueError(f"{path}: checkpoint config differs from the learner's (allow_config_change=True "
                              "to override)")
@@ -2950,6 +3142,10 @@ class Learner:
                 g["lr_mult"] = float(self.cfg.class_deck_mech_lr_mult)
             if g.get("ally_coop_v1"):
                 g["lr_mult"] = float(self.cfg.ally_coop_v1_lr_mult)
+            if g.get("specialist_v2"):
+                g["lr_mult"] = float(self.cfg.specialist_v2_lr_mult)
+            if g.get("ctde_critic") and self.ctde_cfg is not None:
+                g["lr_mult"] = float(self.ctde_cfg.lr_mult)
             if not g.get("critic"):
                 g["lr"] = float(resumed_lr * g.get("lr_mult", 1.0))
         if self.cfg.plans.hold_on:
@@ -3008,6 +3204,11 @@ class Learner:
             cc = c["critic"]
             self.critic_first, self.switched_at = cc["first_update"], cc["switched_at"]
             self._switch_window = [list(map(float, r)) for r in cc["window"]]
+        if self.ctde_cfg is not None:
+            cs = c.get("ctde_start_update")
+            self._ctde_start_update = None if cs is None else int(cs)
+        else:
+            self._ctde_start_update = None
         self.ret_moments.load(ck["ret_moments"])
         rng = ck["rng"]
         torch.set_rng_state(rng["torch"])

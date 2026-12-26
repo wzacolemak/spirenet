@@ -1,0 +1,408 @@
+from __future__ import annotations
+
+import dataclasses
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+
+PY_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = PY_ROOT.parent
+if str(PY_ROOT) not in sys.path:
+    sys.path.insert(0, str(PY_ROOT))
+
+import spire.host as sh  # noqa: E402
+from spire import ipc  # noqa: E402
+from spire.ctde_critic_v1 import (  # noqa: E402
+    CTDE_ALLY_DIM,
+    CtdeCriticPPOConfig,
+    build_main_step_priv_ally,
+    extract_partner_priv_snapshot,
+)
+from spire.evalpanel import load_policy_net  # noqa: E402
+from spire.learner import Learner  # noqa: E402
+from spire.model import SpireNet, hl_gauss_probs  # noqa: E402
+from spire.partner_pool import PartnerPool  # noqa: E402
+from spire.rewards import RoomIds, frame_facts  # noqa: E402
+from spire.rollout import RolloutConfig, RolloutStore, build_batch  # noqa: E402
+from spire.schema import G, ResetFlag  # noqa: E402
+from spire.tokenize import Tokenizer  # noqa: E402
+from spire.train import load_config, load_vocab  # noqa: E402
+from spire.vocab import Catalog, Vocab  # noqa: E402
+
+VOCAB_PATH = REPO_ROOT / "host/vocab/vocab.json"
+CATALOG_PATH = REPO_ROOT / "host/vocab/catalog.json"
+HOST_DLL = REPO_ROOT / "host/out/bin/SpireHost/release/SpireHost.dll"
+PARTNER_MANIFEST = Path("/home/colemak/projects/spire2advisor/checkpoints/partner_pool_v01150.json")
+IRONCLAD_CFG = PY_ROOT / "configs/runs/ironclad-2p-async-race-local4090.json"
+SILENT_L4_CFG = PY_ROOT / "configs/runs/silent-2p-async-race-l4.json"
+SILENT_LOCAL_CFG = PY_ROOT / "configs/runs/silent-2p-async-race-local4090.json"
+IRONCLAD_LIVE = REPO_ROOT / "runs/ironclad-2p-async-race-v0115/ckpt/latest.pt"
+SILENT_SYNCED = Path("/home/colemak/projects/spire2advisor/runs/silent-2p-async-race-v0115/synced/latest.pt")
+
+BASE_FLAGS = 134216475
+CALC6R6_FLAGS = BASE_FLAGS | int(ResetFlag.CALC6R6_TRUTH)
+
+
+def _start_host() -> sh.HostProcess:
+    cmd = ("/home/colemak/.dotnet/dotnet", str(HOST_DLL), "--serve")
+    env = {
+        **os.environ,
+        "DOTNET_ROOT": "/home/colemak/.dotnet",
+        "SPIREHOST_GAME_DIR": str(REPO_ROOT / "host/game"),
+        "SPIREHOST_CALC_SHIV_BUFF": "1",
+    }
+    return sh.HostProcess(sh.HostConfig(command=cmd, env=env, start_timeout=30.0))
+
+
+def _collect_2p_frames(vocab: Vocab, chars: tuple[str, str], *, flags: int = CALC6R6_FLAGS, max_steps: int = 80):
+    h = _start_host()
+    frames = []
+    try:
+        c0 = vocab["character"].index[chars[0]]
+        c1 = vocab["character"].index[chars[1]]
+        f = h.reset(characters=(c0, c1), ascension=10, flags=flags, view_mode=1, view_seat=0, seed=12345)
+        for _ in range(max_steps):
+            frames.append(f)
+            if f.msg_type != 1:
+                break
+            if len(frames) >= 12 and any(int(x.glob[G.IN_COMBAT]) > 0 for x in frames):
+                seats = {int(x.gvals[G.ACTING_SEAT]) for x in frames if int(x.glob[G.IN_COMBAT]) > 0}
+                if len(seats) >= 2:
+                    break
+            f = h.step(0)
+        return frames
+    finally:
+        h.close()
+
+
+def test_configs_enable_part_a_and_ctde():
+    for path in (IRONCLAD_CFG, SILENT_L4_CFG, SILENT_LOCAL_CFG):
+        cfg = load_config(path)
+        assert cfg.tokenizer.calc6r6_inputs is True
+        assert cfg.actor.reset_flags == CALC6R6_FLAGS
+        m = cfg.model.config()
+        assert m.draw_top_select_v1 is True
+        assert m.dominated_and_power_first_v1 is True
+        assert m.enchant_select_v1 is True
+        assert m.pile_forecast_v2 is True
+        assert m.macro_pubrun_fix_v1 is True
+        assert m.calc6r6_inputs_v1 is True
+        assert m.ctde_critic_v1 is True
+        assert cfg.ppo.specialist_v2_lr_mult == 5.0
+        assert cfg.ppo.ctde_critic is not None
+        assert cfg.ppo.ctde_critic.warmup_updates == 20
+        assert cfg.ppo.ctde_critic.ramp_updates == 30
+        assert cfg.ppo.ctde_critic.max_beta == 0.75
+        assert cfg.ppo.ctde_critic.ev_guard_margin == 0.02
+        assert cfg.ppo.ctde_critic.distill_public_value is True
+    l4 = load_config(SILENT_L4_CFG)
+    assert l4.ppo.micro_tokens == 12288
+    assert l4.learner.micro_tokens == 12288
+
+
+@pytest.mark.skipif(not (HOST_DLL.is_file() and PARTNER_MANIFEST.is_file()), reason="host/partner pool missing")
+def test_partner_pool_calc6r6_and_priv_snapshot():
+    vocab = Vocab.load(VOCAB_PATH)
+    pool = PartnerPool(
+        PARTNER_MANIFEST,
+        characters=("DEFECT", "IRONCLAD", "SILENT"),
+        device="cpu",
+        use_bf16=False,
+        vocab_path=VOCAB_PATH,
+        catalog_path=CATALOG_PATH,
+        allow_calc6r6=True,
+    )
+    assert pool.reset_flags == CALC6R6_FLAGS
+
+    h = _start_host()
+    try:
+        f = h.reset(
+            characters=(vocab["character"].index["IRONCLAD"], vocab["character"].index["DEFECT"]),
+            ascension=10,
+            flags=CALC6R6_FLAGS,
+            view_mode=1,
+            view_seat=0,
+            seed=2026,
+        )
+        snap = None
+        seen_combat_seat0 = seen_combat_seat1 = False
+        seen_meta_net = False
+        for _ in range(60):
+            if f.msg_type != 1:
+                break
+            seat = int(f.gvals[G.ACTING_SEAT])
+            ch = "IRONCLAD" if seat == 0 else "DEFECT"
+            action, meta = pool.act_with_meta(ch, f, temperature=0.0)
+            assert 0 <= action < int(f.n_actions)
+            if meta["has_net"] > 0.5:
+                seen_meta_net = True
+                for k in ("value", "pwin", "floors", "hp_pred", "norm_ent"):
+                    assert np.isfinite(meta[k]), f"non-finite meta[{k}]={meta[k]}"
+                assert 0.0 <= meta["norm_ent"] <= 1.0
+                assert 0.0 <= meta["pwin"] <= 1.0
+            if seat == 1:
+                snap = extract_partner_priv_snapshot(f, meta, action, prev_v=None if snap is None else snap.partner_v)
+                assert snap.vec32_base.shape == (CTDE_ALLY_DIM,)
+                assert np.all(np.isfinite(snap.vec32_base))
+                if int(f.glob[G.IN_COMBAT]) > 0:
+                    seen_combat_seat1 = True
+            elif int(f.glob[G.IN_COMBAT]) > 0:
+                seen_combat_seat0 = True
+                if snap is not None:
+                    pa = build_main_step_priv_ally(snap, f)
+                    assert pa.shape == (CTDE_ALLY_DIM,)
+                    assert pa[0] == 1.0 and pa[31] == 1.0
+                    assert np.all(np.isfinite(pa))
+            if seen_combat_seat0 and seen_combat_seat1 and seen_meta_net:
+                break
+            f = h.step(action)
+        assert seen_meta_net
+        assert seen_combat_seat0 and seen_combat_seat1
+
+        # 1P solo frame must always produce exact zeros even with a populated partner snapshot.
+        f1 = h.reset(
+            characters=(vocab["character"].index["SILENT"],),
+            ascension=10,
+            flags=CALC6R6_FLAGS,
+            view_mode=0,
+            view_seat=-1,
+            seed=99,
+        )
+        assert np.all(build_main_step_priv_ally(snap, f1) == 0.0)
+    finally:
+        h.close()
+
+
+@pytest.mark.skipif(not HOST_DLL.is_file(), reason="host dll missing")
+def test_ctde_zero_forward_leakage_and_grad_isolation():
+    cfg = load_config(IRONCLAD_CFG)
+    vocab, catalog = load_vocab(cfg)
+    tok = Tokenizer(vocab, cfg.tokenizer, native=False)
+    net = SpireNet(tok.layout, cfg.model.config(), catalog).eval()
+
+    frames = _collect_2p_frames(vocab, ("IRONCLAD", "DEFECT"))
+    obs = [f for f in frames if f.msg_type == 1][:4]
+    batch = tok.collate(tuple(tok.encode(f) for f in obs))
+    B = len(obs)
+    priv_zero = torch.zeros((B, CTDE_ALLY_DIM), dtype=torch.float32)
+    priv_on = torch.zeros((B, CTDE_ALLY_DIM), dtype=torch.float32)
+    priv_on[:, 0] = 1.0
+    priv_on[:, 2] = 1.0
+    priv_on[:, 5] = 0.65
+    priv_on[:, 11] = 0.5
+    priv_on[:, 31] = 1.0
+
+    with torch.no_grad():
+        out_pub0 = net(batch)
+        out_ctde0 = net.forward_ctde(batch, priv_on)
+        assert torch.equal(out_ctde0["ctde_value"], out_pub0["value"])
+        assert torch.equal(out_ctde0["ctde_value_logits"], out_pub0["value_logits"])
+
+    # Mutate CTDE weights to non-zero and verify zero public forward leakage + 1P exact zero delta.
+    assert net.ctde_critic_v1 is not None
+    with torch.no_grad():
+        net.ctde_critic_v1.delta_out.weight.normal_(0.0, 0.05)
+
+    with torch.no_grad():
+        out_pub1 = net(batch)
+        for k in ("logits", "value", "value_logits", "pwin_logit", "floors_pred", "hp_pred"):
+            assert torch.equal(out_pub0[k], out_pub1[k]), f"public leak detected in {k}"
+        out_solo = net.forward_ctde(batch, priv_zero)
+        assert torch.equal(out_solo["ctde_value"], out_pub1["value"])
+        out_priv = net.forward_ctde(batch, priv_on)
+        assert float((out_priv["ctde_value"] - out_pub1["value"]).abs().max().item()) > 1e-4
+
+    # Backward of CTDE loss alone must leave ALL non-CTDE gradients None or exact 0.0.
+    net.train()
+    net.zero_grad(set_to_none=True)
+    out = net.forward_ctde(batch, priv_on)
+    tgt = torch.full((B,), 0.8, dtype=torch.float32)
+    p_tgt = hl_gauss_probs(tgt, net.val_edges, cfg.model.value_vmin, cfg.model.value_vmax, cfg.model.value_sigma)
+    loss_ctde = -(p_tgt * F.log_softmax(out["ctde_value_logits"], dim=-1)).sum(-1).mean()
+    loss_ctde.backward()
+
+    ctde_nonzero = 0
+    for name, p in net.named_parameters():
+        if name.startswith("ctde_critic_v1."):
+            assert p.grad is not None and bool(torch.isfinite(p.grad).all().item()), name
+            if float(p.grad.abs().max().item()) > 0.0:
+                ctde_nonzero += 1
+        else:
+            assert p.grad is None or float(p.grad.abs().max().item()) == 0.0, f"grad leak into {name}"
+    assert ctde_nonzero == sum(1 for _ in net.ctde_critic_v1.parameters())
+
+
+@pytest.mark.skipif(not HOST_DLL.is_file(), reason="host dll missing")
+def test_ctde_ipc_and_learner_warmup_ramp_ev_guard(tmp_path: Path):
+    cfg = load_config(SILENT_L4_CFG)
+    vocab, catalog = load_vocab(cfg)
+    tok = Tokenizer(vocab, cfg.tokenizer, native=False)
+    ppo = dataclasses.replace(
+        cfg.ppo,
+        epochs=1,
+        minibatch=8,
+        micro_batch=4,
+        micro_tokens=None,
+        bf16=False,
+        ctde_critic=CtdeCriticPPOConfig(
+            vf_coef=0.5,
+            lr_mult=10.0,
+            warmup_updates=1,
+            ramp_updates=2,
+            max_beta=0.75,
+            ev_guard_margin=0.02,
+            distill_public_value=True,
+        ),
+    )
+    net = SpireNet(tok.layout, cfg.model.config(), catalog)
+    learner = Learner(net, tok, ppo, device=torch.device("cpu"), fast=False, plan_k=cfg.model.plan_slots)
+
+    frames = _collect_2p_frames(vocab, ("SILENT", "DEFECT"))
+    obs = [f for f in frames if f.msg_type == 1][:10]
+    assert len(obs) >= 6
+    samples = [tok.encode(f) for f in obs]
+
+    segs: list = []
+    store = RolloutStore(
+        segs.append,
+        RoomIds.from_vocab(vocab),
+        config=RolloutConfig(segment_len=64, max_pending_steps=256),
+        rewards=dataclasses.replace(cfg.rewards, gamma=ppo.gae.gamma),
+        judged=False,
+        beh_temp=True,
+        record_prog=True,
+        ctde=True,
+    )
+    c_s = vocab["character"].index["SILENT"]
+    c_d = vocab["character"].index["DEFECT"]
+    store.begin_episode(0, (c_s, c_d), ascension=10, seed_id=7)
+    for k, (f, s) in enumerate(zip(obs[:-1], samples[:-1])):
+        pa = np.zeros(CTDE_ALLY_DIM, dtype=np.float32)
+        pa[0] = 1.0
+        pa[5] = 0.2 + 0.05 * k
+        pa[31] = 1.0
+        store.add_step(0, frame_facts(f), s, 0, -0.5, 0.1 * k, 0, beh_temp=1.0, ctde=(0.12 * k, pa))
+    store.truncate_episode(0, frame_facts(obs[-1]), 0.5, samples[-1], next_value_ctde=0.55)
+    assert len(segs) == 1
+
+    # IPC round-trip preserves CTDE fields exactly.
+    blob = ipc.pack_segment(segs[0])
+    dec = ipc.decode_segment(blob)
+    assert dec.values_ctde is not None and dec.priv_ally is not None
+    assert np.allclose(dec.values_ctde, segs[0].values_ctde)
+    assert np.array_equal(dec.priv_ally, segs[0].priv_ally)
+    assert dec.bootstrap_ctde == pytest.approx(segs[0].bootstrap_ctde)
+
+    # Update 0: warmup -> beta_eff == 0.0, ctde_start_update == 0
+    m0 = learner.update([dec])
+    assert "ctde_critic" in m0
+    assert m0["ctde_critic"]["beta_sched"] == 0.0
+    assert m0["ctde_critic"]["beta_eff"] == 0.0
+    assert m0["ctde_critic"]["start_update"] == 0
+    assert np.isfinite(m0["ctde_critic"]["loss"])
+    assert "specialist_v2_lr" in m0 and "ally_coop_v1_lr" in m0
+
+    # Save & reload preserves ctde_start_update
+    ckpt = tmp_path / "ctde_test.pt"
+    learner.save(ckpt)
+    net2 = SpireNet(tok.layout, cfg.model.config(), catalog)
+    learner2 = Learner(net2, tok, ppo, device=torch.device("cpu"), fast=False, plan_k=cfg.model.plan_slots)
+    learner2.load(ckpt)
+    assert learner2._ctde_start_update == 0
+
+    # Update 1: elapsed == 1 >= warmup_updates (1) -> ramp active
+    dec1 = ipc.decode_segment(blob)
+    m1 = learner2.update([dec1])
+    assert m1["ctde_critic"]["beta_sched"] == pytest.approx(0.75 * 0.5)
+    assert np.isfinite(m1["ctde_critic"]["loss"])
+
+    # EV guard clamps beta_eff to 0.0 when n_priv >= 64 and ev_ctde < ev_pub - margin
+    rb_big = build_batch([dec1] * 10, ppo.gae, learner2.version)
+    assert rb_big.priv_ally is not None and rb_big.ret_ctde is not None and rb_big.values_ctde is not None
+    rb_big.values = rb_big.returns.copy()
+    rb_big.values_ctde = -rb_big.ret_ctde.copy() * 3.0 - 5.0
+    st = learner2._ctde_mix(rb_big)
+    assert st["beta_sched"] > 0.0
+    assert st["ev_guarded"] is True
+    assert st["beta_eff"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "cfg_path,src_ckpt,chars",
+    [
+        (IRONCLAD_CFG, IRONCLAD_LIVE, ("IRONCLAD", "DEFECT")),
+        (SILENT_L4_CFG, SILENT_SYNCED, ("SILENT", "IRONCLAD")),
+    ],
+)
+@pytest.mark.skipif(not HOST_DLL.is_file(), reason="host dll missing")
+def test_live_checkpoint_upgrade_step0_exact_parity(tmp_path: Path, cfg_path: Path, src_ckpt: Path, chars: tuple[str, str]):
+    if not src_ckpt.is_file():
+        pytest.skip(f"checkpoint not found: {src_ckpt}")
+    out_ckpt = tmp_path / "upgraded.pt"
+    env = {
+        **os.environ,
+        "CUDA_VISIBLE_DEVICES": "",
+        "SPIREHOST_GAME_DIR": str(REPO_ROOT / "host/game"),
+    }
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(PY_ROOT / "scripts/make_warmstart_ckpt.py"),
+            "--in",
+            str(src_ckpt),
+            "--out",
+            str(out_ckpt),
+            "--run-config",
+            str(cfg_path),
+            "--preserve-counters",
+        ],
+        env=env,
+        cwd=str(PY_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    assert "SELF-VERIFY OK" in res.stdout
+
+    src_ck = torch.load(src_ckpt, map_location="cpu", weights_only=True)
+    up_ck = torch.load(out_ckpt, map_location="cpu", weights_only=True)
+    assert up_ck["counters"]["updates"] == src_ck["counters"]["updates"]
+    assert up_ck["counters"]["samples_seen"] == src_ck["counters"]["samples_seen"]
+    assert up_ck["counters"]["ema_steps"] == src_ck["counters"]["ema_steps"]
+    assert tuple(up_ck["model"]["relic_mech.global_in.weight"].shape) == (384, 33)
+    assert tuple(up_ck["model"]["relic_mech.global_post.weight"].shape) == (384, 33)
+
+    net_old, tok_old, _, _ = load_policy_net(
+        src_ckpt, device="cpu", weights="ema", vocab_path=VOCAB_PATH, catalog_path=CATALOG_PATH
+    )
+    net_new, tok_new, _, _ = load_policy_net(
+        out_ckpt, device="cpu", weights="ema", vocab_path=VOCAB_PATH, catalog_path=CATALOG_PATH
+    )
+    net_old.eval()
+    net_new.eval()
+
+    frames = _collect_2p_frames(tok_new.vocab, chars, flags=CALC6R6_FLAGS)
+    obs = [f for f in frames if f.msg_type == 1]
+    assert any(int(f.glob[G.IN_COMBAT]) > 0 and int(f.gvals[G.ACTING_SEAT]) == 0 for f in obs)
+    assert any(int(f.glob[G.IN_COMBAT]) > 0 and int(f.gvals[G.ACTING_SEAT]) == 1 for f in obs)
+
+    # Compare on frames stripped of calc6r6 or with tok_old having calc6r6_inputs=True (identical legacy view)
+    tok_old_c6 = Tokenizer(tok_old.vocab, dataclasses.replace(tok_old.config, calc6r6_inputs=True), native=False)
+    for f in obs[:16]:
+        b_old = tok_old_c6.collate((tok_old_c6.encode(f),))
+        b_new = tok_new.collate((tok_new.encode(f),))
+        with torch.no_grad():
+            o_old = net_old(b_old)
+            o_new = net_new(b_new)
+        n_a = int(f.n_actions)
+        d_logit = float((o_new["logits"][0, :n_a] - o_old["logits"][0, :n_a]).abs().max().item())
+        d_val = float((o_new["value"] - o_old["value"]).abs().max().item())
+        assert d_logit == 0.0, f"Step-0 logit drift {d_logit} on kind={int(f.glob[G.KIND])} seat={int(f.gvals[G.ACTING_SEAT])}"
+        assert d_val == 0.0, f"Step-0 value drift {d_val} on kind={int(f.glob[G.KIND])} seat={int(f.gvals[G.ACTING_SEAT])}"
