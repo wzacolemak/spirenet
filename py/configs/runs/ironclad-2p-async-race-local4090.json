@@ -432,5 +432,14 @@
  "migrate_inputs2": false,
  "migrate_rules": false,
  "rules_free": false,
- "reset_seat_symmetry_optimizer": false
+ "reset_seat_symmetry_optimizer": false,
+ "hard_case": {
+  "mode": "seed_replay",
+  "p_hard": 0.3,
+  "pool_size": 512,
+  "max_replays": 2,
+  "max_age_updates": 200,
+  "free_plan_only": false,
+  "seed": 20261227
+ }
 }

@@ -80,7 +80,7 @@
   "epochs": 1,
   "minibatch": 4096,
   "micro_batch": 256,
-  "micro_tokens": 16384,
+  "micro_tokens": 12288,
   "clip": 0.2,
   "adv_norm": true,
   "ent_coef": 0.003,
@@ -365,7 +365,7 @@
   "max_staleness": 16,
   "checkpoint_interval_s": 600.0,
   "milestone_every_updates": 0,
-  "micro_tokens": 16384,
+  "micro_tokens": 12288,
   "priority": "",
   "cpus": "",
   "gpu_priority": "",
@@ -438,5 +438,14 @@
  "migrate_inputs2": false,
  "migrate_rules": false,
  "rules_free": false,
- "reset_seat_symmetry_optimizer": false
+ "reset_seat_symmetry_optimizer": false,
+ "hard_case": {
+  "mode": "seed_replay",
+  "p_hard": 0.3,
+  "pool_size": 512,
+  "max_replays": 2,
+  "max_age_updates": 200,
+  "free_plan_only": true,
+  "seed": 20261227
+ }
 }
