@@ -193,6 +193,8 @@ class PPOConfig:
     crystal_mech_lr_mult: float = 1.0
     # Dedicated LR multiplier for zero-init ClassDeckMechModule parameters (1.0 = default, omitted from config dicts)
     class_deck_mech_lr_mult: float = 1.0
+    # Dedicated LR multiplier for zero-init AllyCoopV1Module parameters (1.0 = default, omitted from config dicts)
+    ally_coop_v1_lr_mult: float = 1.0
 
     def __post_init__(self) -> None:
         assert self.kl_lr_target is None or (math.isfinite(self.kl_lr_target) and self.kl_lr_target > 0), \
@@ -278,6 +280,8 @@ class PPOConfig:
         assert not (self.bf16 and self.fp16), "ppo.bf16 and ppo.fp16 are mutually exclusive"
         assert math.isfinite(self.class_deck_mech_lr_mult) and self.class_deck_mech_lr_mult > 0.0, \
             f"class_deck_mech_lr_mult {self.class_deck_mech_lr_mult}: must be finite > 0"
+        assert math.isfinite(self.ally_coop_v1_lr_mult) and self.ally_coop_v1_lr_mult > 0.0, \
+            f"ally_coop_v1_lr_mult {self.ally_coop_v1_lr_mult}: must be finite > 0"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -307,6 +311,8 @@ class PPOConfig:
             del d["fp16"]
         if self.class_deck_mech_lr_mult == 1.0:
             del d["class_deck_mech_lr_mult"]
+        if self.ally_coop_v1_lr_mult == 1.0:
+            del d["ally_coop_v1_lr_mult"]
         for k, v in _EXIT_CONFIG_DEFAULTS:
             if d[k] == v:
                 del d[k]
@@ -543,6 +549,7 @@ def _param_groups(
     fool_mech_lr_mult: float = 1.0,
     crystal_mech_lr_mult: float = 1.0,
     class_deck_mech_lr_mult: float = 1.0,
+    ally_coop_v1_lr_mult: float = 1.0,
     *,
     split_plan: bool | None = None,
 ) -> list[dict[str, Any]]:
@@ -566,6 +573,8 @@ def _param_groups(
     cm_other: list[nn.Parameter] = []
     cdm_decay: list[nn.Parameter] = []
     cdm_other: list[nn.Parameter] = []
+    ac1_decay: list[nn.Parameter] = []
+    ac1_other: list[nn.Parameter] = []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
@@ -589,6 +598,11 @@ def _param_groups(
                 cdm_other.append(p)
             else:
                 cdm_decay.append(p)
+        elif name.startswith("ally_coop_v1."):
+            if p.ndim < 2 or id(p) in no_decay:
+                ac1_other.append(p)
+            else:
+                ac1_decay.append(p)
         elif do_split_plan and name in plan_set:
             plan_p.append(p)
         elif p.ndim < 2 or id(p) in no_decay:
@@ -605,6 +619,8 @@ def _param_groups(
         f"ppo.crystal_mech_lr_mult={crystal_mech_lr_mult} requires model.crystal_mech = True"
     assert class_deck_mech_lr_mult == 1.0 or bool(cdm_decay or cdm_other), \
         f"ppo.class_deck_mech_lr_mult={class_deck_mech_lr_mult} requires model.class_deck_mech = True"
+    assert ally_coop_v1_lr_mult == 1.0 or bool(ac1_decay or ac1_other), \
+        f"ppo.ally_coop_v1_lr_mult={ally_coop_v1_lr_mult} requires model.ally_coop_v1 = True"
     groups: list[dict[str, Any]] = [
         {"params": decay, "weight_decay": weight_decay},
         {"params": other, "weight_decay": 0.0},
@@ -650,6 +666,16 @@ def _param_groups(
         groups.append({
             "params": cdm_other, "weight_decay": 0.0,
             "lr_mult": float(class_deck_mech_lr_mult), "class_deck_mech": True,
+        })
+    if ac1_decay:
+        groups.append({
+            "params": ac1_decay, "weight_decay": weight_decay,
+            "lr_mult": float(ally_coop_v1_lr_mult), "ally_coop_v1": True,
+        })
+    if ac1_other:
+        groups.append({
+            "params": ac1_other, "weight_decay": 0.0,
+            "lr_mult": float(ally_coop_v1_lr_mult), "ally_coop_v1": True,
         })
     return [g for g in groups if g["params"]]
 
@@ -870,6 +896,7 @@ class Learner:
                 fool_mech_lr_mult=cfg.fool_mech_lr_mult,
                 crystal_mech_lr_mult=cfg.crystal_mech_lr_mult,
                 class_deck_mech_lr_mult=cfg.class_deck_mech_lr_mult,
+                ally_coop_v1_lr_mult=cfg.ally_coop_v1_lr_mult,
             )
         else:
             assert getattr(model, "critic", None) is None, "model.critic needs ppo.critic"
@@ -880,6 +907,7 @@ class Learner:
                 fool_mech_lr_mult=cfg.fool_mech_lr_mult,
                 crystal_mech_lr_mult=cfg.crystal_mech_lr_mult,
                 class_deck_mech_lr_mult=cfg.class_deck_mech_lr_mult,
+                ally_coop_v1_lr_mult=cfg.ally_coop_v1_lr_mult,
             )
         self.opt = torch.optim.AdamW(groups, lr=cfg.lr, betas=cfg.betas, eps=cfg.adam_eps, fused=cuda)
         for g in self.opt.param_groups:
@@ -1356,6 +1384,8 @@ class Learner:
             metrics["crystal_mech_lr"] = float(lr * cfg.crystal_mech_lr_mult)
         if cfg.class_deck_mech_lr_mult != 1.0:
             metrics["class_deck_mech_lr"] = float(lr * cfg.class_deck_mech_lr_mult)
+        if cfg.ally_coop_v1_lr_mult != 1.0:
+            metrics["ally_coop_v1_lr"] = float(lr * cfg.ally_coop_v1_lr_mult)
         return metrics
 
     def _confident_val_weights(self, rb: RolloutBatch, conf: np.ndarray) -> np.ndarray:
@@ -2721,6 +2751,8 @@ class Learner:
             compared = replace(compared, crystal_mech_lr_mult=self.cfg.crystal_mech_lr_mult)
         if saved_cfg.class_deck_mech_lr_mult != self.cfg.class_deck_mech_lr_mult:
             compared = replace(compared, class_deck_mech_lr_mult=self.cfg.class_deck_mech_lr_mult)
+        if saved_cfg.ally_coop_v1_lr_mult != self.cfg.ally_coop_v1_lr_mult:
+            compared = replace(compared, ally_coop_v1_lr_mult=self.cfg.ally_coop_v1_lr_mult)
         if not allow_config_change and _normalise(compared.to_dict()) != _normalise(self.cfg.to_dict()):
             raise ValueError(f"{path}: checkpoint config differs from the learner's (allow_config_change=True "
                              "to override)")
@@ -2916,6 +2948,8 @@ class Learner:
                 g["lr_mult"] = float(self.cfg.crystal_mech_lr_mult)
             if g.get("class_deck_mech"):
                 g["lr_mult"] = float(self.cfg.class_deck_mech_lr_mult)
+            if g.get("ally_coop_v1"):
+                g["lr_mult"] = float(self.cfg.ally_coop_v1_lr_mult)
             if not g.get("critic"):
                 g["lr"] = float(resumed_lr * g.get("lr_mult", 1.0))
         if self.cfg.plans.hold_on:

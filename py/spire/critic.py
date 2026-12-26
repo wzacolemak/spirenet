@@ -240,6 +240,7 @@ def optimizer_groups(
     fool_mech_lr_mult: float = 1.0,
     crystal_mech_lr_mult: float = 1.0,
     class_deck_mech_lr_mult: float = 1.0,
+    ally_coop_v1_lr_mult: float = 1.0,
     combat_tactical_v2_lr_mult: float = 1.0,
     pile_forecast_v1_lr_mult: float = 5.0,
     pile_forecast_v2_lr_mult: float = 5.0,
@@ -276,6 +277,7 @@ def optimizer_groups(
     fm: list[nn.Parameter] = []
     cm: list[nn.Parameter] = []
     cdm: list[nn.Parameter] = []
+    ac1: list[nn.Parameter] = []
     ct2: list[nn.Parameter] = []
     pf1: list[nn.Parameter] = []
     c5: list[nn.Parameter] = []
@@ -302,6 +304,8 @@ def optimizer_groups(
             cm.append(p)
         elif name.startswith("class_deck_mech."):
             cdm.append(p)
+        elif name.startswith("ally_coop_v1."):
+            ac1.append(p)
         elif name.startswith("combat_tactical_v2."):
             ct2.append(p)
         elif name.startswith("pile_forecast_v1."):
@@ -345,6 +349,9 @@ def optimizer_groups(
     )
     assert class_deck_mech_lr_mult == 1.0 or bool(cdm), (
         f"ppo.class_deck_mech_lr_mult={class_deck_mech_lr_mult} requires model.class_deck_mech = True"
+    )
+    assert ally_coop_v1_lr_mult == 1.0 or bool(ac1), (
+        f"ppo.ally_coop_v1_lr_mult={ally_coop_v1_lr_mult} requires model.ally_coop_v1 = True"
     )
     assert combat_tactical_v2_lr_mult == 1.0 or bool(ct2), (
         f"ppo.combat_tactical_v2_lr_mult={combat_tactical_v2_lr_mult} requires model.combat_tactical_v2 = True"
@@ -413,6 +420,10 @@ def optimizer_groups(
         {**g, "lr_mult": float(class_deck_mech_lr_mult), "class_deck_mech": True}
         for g in _groups(cdm, no_decay, weight_decay)
     ]
+    ac1_groups = [
+        {**g, "lr_mult": float(ally_coop_v1_lr_mult), "ally_coop_v1": True}
+        for g in _groups(ac1, no_decay, weight_decay)
+    ]
     ct2_groups = [
         {**g, "lr_mult": float(combat_tactical_v2_lr_mult), "combat_tactical_v2": True}
         for g in _groups(ct2, no_decay, weight_decay)
@@ -480,6 +491,7 @@ def optimizer_groups(
         + fm_groups
         + cm_groups
         + cdm_groups
+        + ac1_groups
         + ct2_groups
         + pf1_groups
         + c5_groups

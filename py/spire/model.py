@@ -78,6 +78,7 @@ from .silent_control_v1 import SilentControlV1Module
 from .silent_control_v2 import SilentControlV2Module
 from .silent_shiv_v1 import SilentShivControlV1Module
 from .synergy_draft_v1 import SynergyDraftV1Module
+from .ally_coop_v1 import AllyCoopV1Module
 from .structured_obs import StructuredObsModule
 from .tactical_mech import MAP_DP_STEPS as _TACTICAL_MAP_DP_STEPS, TacticalMech, _tactical_map_dp_step
 from .vocab import Catalog
@@ -350,6 +351,8 @@ def fill_skipped_zero_grads(model: nn.Module) -> None:
         skipped.extend(net.silent_shiv_v1.parameters())
     if net.synergy_draft_v1 is not None:
         skipped.extend(net.synergy_draft_v1.parameters())
+    if net.ally_coop_v1 is not None:
+        skipped.extend(net.ally_coop_v1.parameters())
     if net.regent_control_v1 is not None:
         skipped.extend(net.regent_control_v1.parameters())
     if net.regent_control_v2 is not None:
@@ -546,6 +549,8 @@ class ModelConfig:
     """Zero-init pure-Python Silent Shiv Control v1 3-branch tactical & macro residual module."""
     synergy_draft_v1: bool = False
     """Zero-init pure-Python Synergy x Relic x Speculative Option Value out-of-combat residual module."""
+    ally_coop_v1: bool = False
+    """Zero-init pure-Python teammate class, public deck, relic & potion awareness module (2P only)."""
     regent_control_v1: bool = False
     """Zero-init pure-Python Regent Control v1 3-branch causal tactical module (Stars/Forge/SB/Boss guards)."""
     regent_control_v2: bool = False
@@ -602,6 +607,7 @@ class ModelConfig:
         assert isinstance(self.silent_control_v2, bool), f"silent_control_v2 {self.silent_control_v2!r}: bool"
         assert isinstance(self.silent_shiv_v1, bool), f"silent_shiv_v1 {self.silent_shiv_v1!r}: bool"
         assert isinstance(self.synergy_draft_v1, bool), f"synergy_draft_v1 {self.synergy_draft_v1!r}: bool"
+        assert isinstance(self.ally_coop_v1, bool), f"ally_coop_v1 {self.ally_coop_v1!r}: bool"
         assert isinstance(self.regent_control_v1, bool), f"regent_control_v1 {self.regent_control_v1!r}: bool"
         assert isinstance(self.regent_control_v2, bool), f"regent_control_v2 {self.regent_control_v2!r}: bool"
         assert isinstance(self.necro_control_v1, bool), f"necro_control_v1 {self.necro_control_v1!r}: bool"
@@ -685,6 +691,8 @@ def model_config_dict(config: ModelConfig) -> dict[str, Any]:
         del d["silent_shiv_v1"]
     if not config.synergy_draft_v1:
         del d["synergy_draft_v1"]
+    if not config.ally_coop_v1:
+        del d["ally_coop_v1"]
     if not config.regent_control_v1:
         del d["regent_control_v1"]
     if not config.regent_control_v2:
@@ -977,6 +985,7 @@ class SpireNet(nn.Module):
         self.silent_control_v2: SilentControlV2Module | None = None
         self.silent_shiv_v1: SilentShivControlV1Module | None = None
         self.synergy_draft_v1: SynergyDraftV1Module | None = None
+        self.ally_coop_v1: AllyCoopV1Module | None = None
         self.regent_control_v1: RegentControlV1Module | None = None
         self.regent_control_v2: RegentControlV2Module | None = None
         self.necro_control_v1: NecroControlV1Module | None = None
@@ -1221,6 +1230,10 @@ class SpireNet(nn.Module):
             with torch.random.fork_rng(devices=[]):
                 self.synergy_draft_v1 = SynergyDraftV1Module(layout, catalog, d)
                 self.synergy_draft_v1.reset_deterministic(config.init_std)
+        if config.ally_coop_v1:
+            with torch.random.fork_rng(devices=[]):
+                self.ally_coop_v1 = AllyCoopV1Module(layout, catalog, d, config.d_cond)
+                self.ally_coop_v1.reset_deterministic(config.init_std)
         if config.regent_control_v1:
             with torch.random.fork_rng(devices=[]):
                 self.regent_control_v1 = RegentControlV1Module(layout, d, catalog, config.init_std)
@@ -1334,6 +1347,8 @@ class SpireNet(nn.Module):
             self.silent_shiv_v1.reset_deterministic(self.config.init_std)
         if self.synergy_draft_v1 is not None:
             self.synergy_draft_v1.reset_deterministic(self.config.init_std)
+        if self.ally_coop_v1 is not None:
+            self.ally_coop_v1.reset_deterministic(self.config.init_std)
         if self.regent_control_v1 is not None:
             self.regent_control_v1.reset_deterministic(self.config.init_std)
         if self.regent_control_v2 is not None:
@@ -1818,6 +1833,15 @@ class SpireNet(nn.Module):
                 P_tok, types, batch["raw"], dest,
                 T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw,
             )
+        ac1_glob_pre: Tensor | None = None
+        ac1_glob_post: Tensor | None = None
+        ac1_cond: Tensor | None = None
+        ac1_logit_tok: Tensor | None = None
+        if self.ally_coop_v1 is not None:
+            P_tok, ac1_glob_pre, ac1_glob_post, ac1_cond, ac1_logit_tok = self.ally_coop_v1.apply_post_kid_tok(
+                P_tok, types, batch["raw"], dest, R[:BT, 1],
+                T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw,
+            )
         if self.regent_control_v1 is not None:
             P_tok = self.regent_control_v1.apply_post_kid_tok(
                 P_tok, types, batch["raw"], batch["rel"], dest, B, T,
@@ -1908,6 +1932,8 @@ class SpireNet(nn.Module):
             ban_feat = torch.cat([ban_mean.to(c.dtype), ban_active, ban_frac], dim=1)
             ban_delta = self.ban_cond_proj(ban_feat).to(c.dtype)
             c = torch.where(has_ban, c + ban_delta, c)
+        if ac1_cond is not None:
+            c = c + ac1_cond.to(c.dtype)
         h = self.in_norm(P_tok).view(B, T, d)
         pre_global_delta: Tensor | None = None
         if self.history_proj is not None:
@@ -1952,6 +1978,12 @@ class SpireNet(nn.Module):
         if c6r6_g_post is not None:
             cp = c6r6_g_post.to(h.dtype)
             mech_post_delta = cp if mech_post_delta is None else mech_post_delta.to(h.dtype) + cp
+        if ac1_glob_pre is not None:
+            ap = ac1_glob_pre.to(h.dtype)
+            pre_global_delta = ap if pre_global_delta is None else pre_global_delta + ap
+        if ac1_glob_post is not None:
+            aq = ac1_glob_post.to(h.dtype)
+            mech_post_delta = aq if mech_post_delta is None else mech_post_delta.to(h.dtype) + aq
         if plan_idx is not None:
             assert self.plan_global_emb is not None and plan_is_free is not None
             pg = self.plan_global_emb(plan_idx)
@@ -2006,6 +2038,8 @@ class SpireNet(nn.Module):
         card_logit_tok: Tensor | None = dts1_card_logit_tok
         if es1_card_logit_tok is not None:
             card_logit_tok = es1_card_logit_tok if card_logit_tok is None else (card_logit_tok + es1_card_logit_tok)
+        if ac1_logit_tok is not None:
+            card_logit_tok = ac1_logit_tok if card_logit_tok is None else (card_logit_tok + ac1_logit_tok)
         dts1_act_logit: Tensor | None = None
         if card_logit_tok is not None:
             src_tok = R[a0:N, 0]

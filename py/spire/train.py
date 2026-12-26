@@ -178,6 +178,7 @@ class ModelSection:
     silent_control_v2: bool = False
     silent_shiv_v1: bool = False
     synergy_draft_v1: bool = False
+    ally_coop_v1: bool = False
     regent_control_v1: bool = False
     regent_control_v2: bool = False
     necro_control_v1: bool = False
@@ -202,7 +203,7 @@ class ModelSection:
             "combat_tactical_v2", "pile_forecast_v1", "pile_forecast_v2", "calc5_inputs", "calc6_inputs",
             "calc6r6_inputs_v1", "macro_obs_v1", "macro_pubrun_fix_v1", "crystal_mech_v2", "orb_control_v1",
             "fool_control_v1", "defect_detail_v1", "ironclad_control_v1", "ironclad_control_v2",
-            "silent_control_v1", "silent_control_v2", "silent_shiv_v1", "synergy_draft_v1", "regent_control_v1",
+            "silent_control_v1", "silent_control_v2", "silent_shiv_v1", "synergy_draft_v1", "ally_coop_v1", "regent_control_v1",
             "regent_control_v2", "necro_control_v1", "necro_control_v2", "draw_top_select_v1",
             "dominated_and_power_first_v1", "enchant_select_v1",
         ):
@@ -715,6 +716,8 @@ def check_forecast_flags(cfg: TrainConfig) -> None:
         "ppo.crystal_mech_lr_mult != 1.0 requires model.crystal_mech = true"
     assert cfg.ppo.class_deck_mech_lr_mult == 1.0 or cfg.model.config().class_deck_mech, \
         "ppo.class_deck_mech_lr_mult != 1.0 requires model.class_deck_mech = true"
+    assert cfg.ppo.ally_coop_v1_lr_mult == 1.0 or cfg.model.config().ally_coop_v1, \
+        "ppo.ally_coop_v1_lr_mult != 1.0 requires model.ally_coop_v1 = true"
 
 
 def check_plans(cfg: TrainConfig, vocab: Vocab | None = None, catalog: Catalog | None = None) -> PlanLibrary | None:
@@ -982,6 +985,8 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["ppo"]["crystal_mech_lr_mult"]
     if cfg.ppo.class_deck_mech_lr_mult == 1.0:
         del d["ppo"]["class_deck_mech_lr_mult"]
+    if cfg.ppo.ally_coop_v1_lr_mult == 1.0:
+        del d["ppo"]["ally_coop_v1_lr_mult"]
     for k, v in _EXIT_CONFIG_DEFAULTS:
         if d["ppo"].get(k) == v:
             del d["ppo"][k]

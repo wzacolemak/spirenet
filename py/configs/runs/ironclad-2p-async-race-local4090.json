@@ -71,7 +71,8 @@
   "macro_obs_v1": true,
   "crystal_mech_v2": true,
   "ironclad_control_v1": true,
-  "ironclad_control_v2": true
+  "ironclad_control_v2": true,
+  "ally_coop_v1": true
  },
  "ppo": {
   "epochs": 1,
@@ -159,6 +160,7 @@
   "aux_hp": 0.1,
   "floors_scale": 50.0,
   "lr": 1.5e-05,
+  "ally_coop_v1_lr_mult": 8.0,
   "lr_schedule": "constant",
   "warmup_updates": 0,
   "total_updates": 0,

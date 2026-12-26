@@ -56,6 +56,7 @@ def _build_empty_optimizer_state(net: SpireNet, cfg: Any) -> dict[str, Any]:
             fool_mech_lr_mult=ppo.fool_mech_lr_mult,
             crystal_mech_lr_mult=ppo.crystal_mech_lr_mult,
             class_deck_mech_lr_mult=ppo.class_deck_mech_lr_mult,
+            ally_coop_v1_lr_mult=ppo.ally_coop_v1_lr_mult,
         )
     else:
         plan_lr_mult = ppo.plans.plan_lr_mult if ppo.plans.on else 1.0
@@ -67,6 +68,7 @@ def _build_empty_optimizer_state(net: SpireNet, cfg: Any) -> dict[str, Any]:
             fool_mech_lr_mult=ppo.fool_mech_lr_mult,
             crystal_mech_lr_mult=ppo.crystal_mech_lr_mult,
             class_deck_mech_lr_mult=ppo.class_deck_mech_lr_mult,
+            ally_coop_v1_lr_mult=ppo.ally_coop_v1_lr_mult,
         )
     opt = torch.optim.AdamW(groups, lr=ppo.lr, betas=ppo.betas, eps=ppo.adam_eps, fused=False)
     for g in opt.param_groups:
@@ -109,7 +111,7 @@ def main() -> int:
     if model_in is not ema_in:
         _extend_plan_rows(model_in, target_sd)
 
-    allowed_new_prefixes = ("silent_shiv_v1.", "synergy_draft_v1.")
+    allowed_new_prefixes = ("silent_shiv_v1.", "synergy_draft_v1.", "ally_coop_v1.")
     merged_model: dict[str, torch.Tensor] = {}
     merged_ema: dict[str, torch.Tensor] = {}
     missing: list[str] = []
