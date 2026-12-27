@@ -406,3 +406,91 @@ def test_live_checkpoint_upgrade_step0_exact_parity(tmp_path: Path, cfg_path: Pa
         d_val = float((o_new["value"] - o_old["value"]).abs().max().item())
         assert d_logit == 0.0, f"Step-0 logit drift {d_logit} on kind={int(f.glob[G.KIND])} seat={int(f.gvals[G.ACTING_SEAT])}"
         assert d_val == 0.0, f"Step-0 value drift {d_val} on kind={int(f.glob[G.KIND])} seat={int(f.gvals[G.ACTING_SEAT])}"
+
+
+def test_microstepper_graph_budget_reset_and_oom_fallback(monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+    from spire import trainstep as ts
+    from spire.tokenize import BatchShape
+
+    class _FakeGraph:
+        def __init__(self) -> None:
+            self.resets = 0
+            self.replays = 0
+
+        def reset(self) -> None:
+            self.resets += 1
+
+        def replay(self) -> None:
+            self.replays += 1
+
+    ms = object.__new__(ts.MicroStepper)
+    ms.device = torch.device("cpu")
+    ms.graphs = True
+    ms.tempered = False
+    ms.copy_stream = None
+    ms.shared_input = False
+    ms.critic = False
+    ms.ctde = False
+    ms.micro_steps = 0
+    ms.padded_samples = 0
+    ms.eager_fallbacks = 0
+    ms.captures = 0
+    ms._caps = {}
+    ms._res = {}
+    ms.cfg = SimpleNamespace(micro_batch=64, micro_tokens=12288)
+
+    # 1) Superseded shape calls g.reset() explicitly on evicted graph
+    old_shape = BatchShape(8, 64, 8, 64, 64, 64, 256)
+    g_old = _FakeGraph()
+    ms._caps[(8, 64)] = old_shape
+    ms._res[old_shape] = SimpleNamespace(graphs={False: g_old})
+    grown = ms.shape_for(BatchShape(8, 64, 16, 64, 64, 64, 256), 64)
+    assert grown != old_shape
+    assert g_old.resets == 1
+    assert old_shape not in ms._res
+
+    # 2) Budget cap prevents new captures once _MAX_LIVE_GRAPHS is reached
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev: (12 * 1024**3, 24 * 1024**3))
+    for i in range(ts._MAX_LIVE_GRAPHS):
+        sh_i = BatchShape(8, 128 + i, 8, 64, 64, 64, 256)
+        ms._res[sh_i] = SimpleNamespace(graphs={False: _FakeGraph()})
+    assert ms._live_graph_count() == ts._MAX_LIVE_GRAPHS
+    assert ms._can_capture_graph() is False
+
+    # 3) Low VRAM prevents new captures even when under count budget
+    ms._res.clear()
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev: ((ts._GRAPH_MIN_FREE_MB - 64) * 1024**2, 24 * 1024**3))
+    assert ms._can_capture_graph() is False
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev: ((ts._GRAPH_MIN_FREE_MB + 64) * 1024**2, 24 * 1024**3))
+    assert ms._can_capture_graph() is True
+
+    # 4) OOM during _capture falls back cleanly to eager _body(r) without raising
+    target_shape = BatchShape(8, 64, 8, 64, 64, 64, 256)
+    fake_stage = SimpleNamespace(event=None, prepared_for=None, buf=torch.zeros(1))
+    fake_res = SimpleNamespace(shape=target_shape, dev=torch.zeros(1), stages=[fake_stage], k=0, graphs={}, consumed=None)
+    body_calls = []
+    ms.tok = SimpleNamespace(shape_block=lambda _blk, _idx: target_shape)
+    ms.shape_for = lambda _nat, _cap: target_shape
+    ms._resources = lambda _sh: fake_res
+    ms._fill = lambda *_a, **_kw: None
+    ms._body = lambda r: body_calls.append(r)
+
+    class _DummyEvent:
+        def record(self, *_a):
+            pass
+
+        def synchronize(self):
+            pass
+
+    monkeypatch.setattr(torch.cuda, "Event", _DummyEvent)
+
+    def _boom_capture(_r):
+        raise RuntimeError("CUDA error: out of memory (cuGraphInstantiateWithFlags)")
+
+    ms._capture = _boom_capture
+    ms.run(None, np.array([0], dtype=np.int64), np.zeros((1, 1)), np.zeros((1, 2), dtype=np.int64), 64)
+    assert ms.eager_fallbacks == 1
+    assert body_calls == [fake_res]
+    assert ms.stats()["eager_fallbacks"] == 1
+    assert ms.stats()["live_graphs"] == 0

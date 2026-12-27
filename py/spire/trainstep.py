@@ -74,6 +74,8 @@ DEN_COLS = ("pol", "win", "floors", "hp", "all", "v_scale", "epoch0", "val_w", "
 """Minibatch-level scalars of the loss: denominators, the value-loss scale, the epoch-0 flag, IPW value weight sum, and CTDE denominator."""
 (D_POL, D_WIN, D_FLO, D_HP, D_ALL, D_VSCALE, D_E0, D_VALW, D_CTDE) = range(len(DEN_COLS))
 _ALIGN = 64
+_MAX_LIVE_GRAPHS = 48
+_GRAPH_MIN_FREE_MB = 4096
 
 
 def round_dim(n: int, lo: int) -> int:
@@ -268,6 +270,7 @@ class MicroStepper:
         self._side: torch.cuda.Stream | None = None  # capture stream
         self.micro_steps = 0
         self.padded_samples = 0
+        self.eager_fallbacks = 0
         # One device input buffer for every shape (replays and their input copies are ordered on one stream, so
         # the shapes' static inputs may alias); a larger shape appends a new buffer, captured graphs keep theirs.
         self.copy_stream: torch.cuda.Stream | None = None
@@ -295,11 +298,33 @@ class MicroStepper:
         self.kick_coef[0].fill_(pi_coef)
         self.kick_coef[1].fill_(v_coef)
 
+    def _live_graph_count(self) -> int:
+        return sum(len(res.graphs) for res in self._res.values())
+
+    def _can_capture_graph(self) -> bool:
+        if self._live_graph_count() >= _MAX_LIVE_GRAPHS:
+            return False
+        free_bytes, _ = torch.cuda.mem_get_info(self.device)
+        return free_bytes >= _GRAPH_MIN_FREE_MB * 1024 * 1024
+
+    def _reset_graphs(self, graphs: dict[Any, Any]) -> None:
+        if not graphs:
+            return
+        if getattr(self.device, "type", None) == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()
+        for g in graphs.values():
+            g.reset()
+        graphs.clear()
+
     def set_teacher(self, teacher: nn.Module | None) -> None:
         """Change the teacher; every captured graph is dropped (recaptured at its next use, into a new pool: a pool
         whose graphs are all gone cannot be captured into again)."""
         self.teacher = teacher
+        if any(r.graphs for r in self._res.values()) and getattr(self.device, "type", None) == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()
         for r in self._res.values():
+            for g in r.graphs.values():
+                g.reset()
             r.graphs.clear()
         if self.graphs:
             self.pool = torch.cuda.graph_pool_handle()
@@ -314,7 +339,9 @@ class MicroStepper:
         if cur is not None and cur.fits(need):
             return cur
         if cur is not None:  # superseded: a larger shape for the same (batch, tokens); grow with 25% headroom
-            self._res.pop(cur, None)
+            old = self._res.pop(cur, None)
+            if old is not None and old.graphs:
+                self._reset_graphs(old.graphs)
             grown = [max(x, y) for x, y in zip(cur.astuple(), need.astuple())]
             lo = (8, 8, 8, 64, 64, 64, 256)
             need = BatchShape(*grown[:2], *(round_dim(int(v * 1.25), m) if v > c else v
@@ -502,8 +529,22 @@ class MicroStepper:
             self._body(r)
         else:
             if self.tempered not in r.graphs:
-                self._capture(r)
-            r.graphs[self.tempered].replay()
+                if self._can_capture_graph():
+                    accel_err = getattr(torch, "AcceleratorError", RuntimeError)
+                    try:
+                        self._capture(r)
+                    except (torch.cuda.OutOfMemoryError, accel_err, RuntimeError) as exc:
+                        if "out of memory" not in str(exc).lower():
+                            raise
+                        if getattr(self.device, "type", None) == "cuda":
+                            torch.cuda.empty_cache()
+                        self.eager_fallbacks += 1
+                else:
+                    self.eager_fallbacks += 1
+            if self.tempered in r.graphs:
+                r.graphs[self.tempered].replay()
+            else:
+                self._body(r)
         if r.consumed is not None:
             r.consumed.record(torch.cuda.current_stream(self.device))
 
@@ -702,7 +743,11 @@ class MicroStepper:
                 if self.copy_stream is None or self._capture_needs_cache():
                     torch.cuda.empty_cache()
         g = torch.cuda.CUDAGraph()
-        capture_graph(g, lambda: self._body(r), pool=self.pool, stream=self._side)
+        try:
+            capture_graph(g, lambda: self._body(r), pool=self.pool, stream=self._side)
+        except BaseException:
+            g.reset()
+            raise
         if [p.grad.data_ptr() for p in params] != ptrs:  # type: ignore[union-attr]
             raise RuntimeError("MicroStepper: a capture replaced gradient buffers (accumulation not in place)")
         r.graphs[self.tempered] = g
@@ -719,6 +764,7 @@ class MicroStepper:
 
     def stats(self) -> dict[str, Any]:
         return {"graphs": self.graphs, "captures": self.captures, "graph_shapes": len(self._res),
+                "live_graphs": self._live_graph_count(), "eager_fallbacks": self.eager_fallbacks,
                 "micro_steps": self.micro_steps, "padded_samples": self.padded_samples}
 
 
