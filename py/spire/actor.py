@@ -129,7 +129,7 @@ from .ctde_critic_v1 import (
 )
 from .learner import FileWeightSource, WeightSource
 from .metrics import LONG_EPISODE_DECISIONS, ActionStats, EpisodeRecord, StageClock, canonical_lineup, percentiles
-from .model import GraphRunner, PinnedState, SpireNet, import_weights, packed_layout, packed_views
+from .model import GraphRunner, PinnedState, SpireNet, compile_spire_net, import_weights, packed_layout, packed_views
 from .partner_pool import ASK_EVERY_SEAT_BIT, PartnerConfig, PartnerPool, make_partner_cycle_ban
 from .pipes import PipeMux, PosixPipeMux
 from .proto import Frame, ProtocolError, ResetCmd, parse_frame
@@ -660,8 +660,8 @@ class TorchPolicy:
         # compile_model: the graphs replay a torch.compile'd forward (dynamic shapes; GraphRunner warms up eagerly
         # before every capture, so compilation never happens inside one). Weights still load into ``net``. A critic
         # policy compiles its graphs' entry ``forward_critic`` (torch.compile wraps ``forward`` only; tree p7).
-        fwd = torch.compile(net, dynamic=True).eval() if compile_model and not critic else net
-        critic_fwd = torch.compile(net.forward_critic, dynamic=True) if compile_model and critic else None
+        fwd = compile_spire_net(net, ctde=ctde).eval() if compile_model and not critic else net
+        critic_fwd = compile_spire_net(net, critic=True).eval() if compile_model and critic else None
         self.dtype = dtype
         self.runner = (GraphRunner(fwd, tokenizer, max_graphs=max_graphs, dtype=dtype, critic=critic,  # type: ignore[arg-type]
                                    critic_forward=critic_fwd, include_pwin=include_pwin, ctde=ctde)

@@ -17,7 +17,7 @@ import numpy as np
 import torch
 
 from .cycle import CycleBan
-from .model import GraphRunner, batch_fast_flags_from_samples
+from .model import GraphRunner, batch_fast_flags_from_samples, compile_spire_net
 from .proto import Frame
 from .removal import load_rule
 from .schema import ResetFlag
@@ -132,6 +132,8 @@ class PartnerPool:
         use_graphs: bool = True,
         max_graphs_per_char: int = _PARTNER_MAX_GRAPHS_PER_CHAR,
         graph_min_free_mb: int = _PARTNER_GRAPH_MIN_FREE_MB,
+        compile_model: bool = False,
+        graph_max_batch: int = _PARTNER_GRAPH_MAX_BATCH,
     ) -> None:
         self.manifest_path = Path(manifest_path)
         self.vocab_path = Path(vocab_path)
@@ -140,6 +142,8 @@ class PartnerPool:
         self.use_bf16 = (self.device.type == "cuda") if use_bf16 is None else bool(use_bf16)
         self.allow_calc6r6 = bool(allow_calc6r6)
         self.use_graphs = bool(use_graphs and self.device.type == "cuda")
+        self.compile_model = bool(compile_model and self.device.type == "cuda")
+        self.graph_max_batch = max(8, int(graph_max_batch))
         self.max_graphs_per_char = int(max_graphs_per_char)
         self.graph_min_free_mb = int(graph_min_free_mb)
         self.vocab = Vocab.load(self.vocab_path)
@@ -177,6 +181,8 @@ class PartnerPool:
             for p in net.parameters():
                 p.requires_grad_(False)
             tok = _extend_buckets(tok, self.vocab, allow_calc6r6=self.allow_calc6r6)
+            if self.compile_model:
+                net = compile_spire_net(net).eval()
             self._models[char] = (net, tok, ver)
             if self.use_graphs:
                 self._runners[char] = GraphRunner(
@@ -198,7 +204,7 @@ class PartnerPool:
     def _grow_shape(self, key: str, runner: GraphRunner, sub_samples: Sequence[Sample]) -> BatchShape:
         nat = runner.shape_for(sub_samples)
         need = BatchShape(
-            max(_PARTNER_GRAPH_MAX_BATCH, nat.batch),
+            max(self.graph_max_batch, nat.batch),
             _coarse_partner_tokens(nat.tokens),
             nat.actions,
             nat.kids,
@@ -310,7 +316,7 @@ class PartnerPool:
             bk = _coarse_partner_tokens(int(buckets[i])) if runner is not None else int(buckets[i])
             by_bucket.setdefault(bk, []).append(i)
 
-        max_bs = _PARTNER_GRAPH_MAX_BATCH if runner is not None else _PARTNER_EAGER_MAX_BATCH
+        max_bs = self.graph_max_batch if runner is not None else _PARTNER_EAGER_MAX_BATCH
         gen = rng if rng is not None else np.random.default_rng()
         for bucket_indices in by_bucket.values():
             for off in range(0, len(bucket_indices), max_bs):

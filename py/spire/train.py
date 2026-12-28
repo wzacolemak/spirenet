@@ -1452,6 +1452,8 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
                 catalog_path=cat_p,
                 allow_calc6r6=bool(cfg.tokenizer.calc6r6_inputs),
                 use_graphs=bool(cfg.actor.use_graphs),
+                compile_model=bool(cfg.actor.compile),
+                graph_max_batch=min(32, max(16, cfg.hosts.envs_per_actor // 4)),
             )
             assert partner_pool.reset_flags == reset_flags, (
                 f"partner_pool reset_flags 0x{partner_pool.reset_flags:X} != host reset_flags 0x{reset_flags:X}"

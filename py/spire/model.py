@@ -1450,6 +1450,15 @@ class SpireNet(nn.Module):
         vc, win_logit = self.critic(h, c, batch["tok_mask"], crit)
         return {**out, "vc": vc, "win_logit_c": win_logit}
 
+    def _forward_ctde_with_pre(
+        self, batch: Batch, priv_ally: Tensor, _pre: dict[str, Any], *, flags: BatchFastFlags = FULL_FAST_FLAGS
+    ) -> dict[str, Tensor]:
+        assert self.ctde_critic_v1 is not None, "forward_ctde needs model.ctde_critic_v1"
+        assert self.val_dist is not None, "forward_ctde needs HL-Gauss value_bins > 0"
+        out, h, _c = self._forward(batch, _pre=_pre, flags=flags)
+        ctde_out = self.ctde_critic_v1(h[:, 0], out["value_logits"], priv_ally, self.val_centers)
+        return {**out, **ctde_out}
+
     def _forward(
         self,
         batch: Batch,
@@ -2615,10 +2624,12 @@ def _configure_dynamo_no_duck() -> None:
 
 
 class _CoreForward(nn.Module):
-    def __init__(self, net: SpireNet, *, critic: bool = False, return_trunk: bool = False) -> None:
+    def __init__(self, net: SpireNet, *, critic: bool = False, ctde: bool = False, return_trunk: bool = False) -> None:
         super().__init__()
+        assert not (critic and ctde), "_CoreForward: critic and ctde are mutually exclusive"
         self.net = net
         self.critic = critic
+        self.ctde = ctde
         self.return_trunk = return_trunk
 
     def forward(
@@ -2630,12 +2641,16 @@ class _CoreForward(nn.Module):
         has_crystal: bool = True,
         has_map_nodes: bool = True,
         has_noncombat_macro: bool = True,
+        priv_ally: Tensor | None = None,
     ) -> dict[str, Tensor]:
         flags = BatchFastFlags(has_multiseat, has_crystal, has_map_nodes, has_noncombat_macro)
         if self.critic:
             assert crit is not None
             out = self.net._forward_critic_with_pre(batch, crit, pre, flags=flags)
             return out
+        if self.ctde:
+            assert priv_ally is not None
+            return self.net._forward_ctde_with_pre(batch, priv_ally, pre, flags=flags)
         out, h, _c = self.net._forward(batch, _pre=pre, flags=flags)
         if self.return_trunk:
             return {**out, "trunk_g": h[:, 0]}
@@ -2656,12 +2671,15 @@ class CompiledSpireNet(nn.Module):
     """
 
     def __init__(
-        self, net: SpireNet, *, critic: bool = False, backend: str = "inductor", return_trunk: bool = False
+        self, net: SpireNet, *, critic: bool = False, ctde: bool = False, backend: str = "inductor",
+        return_trunk: bool = False,
     ) -> None:
         super().__init__()
+        assert not (critic and ctde), "CompiledSpireNet: critic and ctde are mutually exclusive"
         _configure_dynamo_no_duck()
         self._orig_mod = net
         self.critic = critic
+        self.ctde = ctde
         self._backend = backend
         self.return_trunk = return_trunk
 
@@ -3275,7 +3293,7 @@ class CompiledSpireNet(nn.Module):
             self._c_dp1 = _tc(_run_dp1)
             self._c_dp1_combat = _tc(_run_dp1_combat)
 
-        self._core_mod = _CoreForward(net, critic=critic, return_trunk=return_trunk)
+        self._core_mod = _CoreForward(net, critic=critic, ctde=ctde, return_trunk=return_trunk)
         self._c_core: Any = torch.compile(self._core_mod, dynamic=True, backend=backend)
 
     def _extract_all(self, batch: Batch, flags: BatchFastFlags = FULL_FAST_FLAGS) -> dict[str, Any]:
@@ -3443,9 +3461,20 @@ class CompiledSpireNet(nn.Module):
             flags.has_multiseat, flags.has_crystal, flags.has_map_nodes, flags.has_noncombat_macro,
         )
 
+    def forward_ctde(
+        self, batch: Batch, priv_ally: Tensor, *, flags: BatchFastFlags = FULL_FAST_FLAGS
+    ) -> dict[str, Tensor]:
+        assert self.ctde, "CompiledSpireNet.forward_ctde requires ctde=True"
+        pre = self._extract_all(batch, flags)
+        return self._c_core(
+            batch, pre, None,
+            flags.has_multiseat, flags.has_crystal, flags.has_map_nodes, flags.has_noncombat_macro,
+            priv_ally,
+        )
+
 
 def compile_spire_net(
-    net: nn.Module, *, critic: bool = False, backend: str = "inductor", return_trunk: bool = False
+    net: nn.Module, *, critic: bool = False, ctde: bool = False, backend: str = "inductor", return_trunk: bool = False
 ) -> Any:
     """Compile a :class:`SpireNet` (or generic ``nn.Module``) with ``dynamic=True`` and duck-shaping off.
 
@@ -3453,6 +3482,7 @@ def compile_spire_net(
     returns a :class:`CompiledSpireNet` that modularly compiles the shared ``no_grad`` extractors
     separately from the differentiable neural core.
     """
+    assert not (critic and ctde), "compile_spire_net: critic and ctde are mutually exclusive"
     _configure_dynamo_no_duck()
     if isinstance(net, SpireNet) and (
         return_trunk
@@ -3477,8 +3507,10 @@ def compile_spire_net(
         or net.enchant_select_v1 is not None
         or net.dominated_and_power_first_v1 is not None
         or net.pile_forecast_v2 is not None
+        or net.ally_coop_v1 is not None
+        or net.ctde_critic_v1 is not None
     ):
-        return CompiledSpireNet(net, critic=critic, backend=backend, return_trunk=return_trunk)
-    target = net.forward_critic if critic else net  # type: ignore[attr-defined]
+        return CompiledSpireNet(net, critic=critic, ctde=ctde, backend=backend, return_trunk=return_trunk)
+    target = net.forward_ctde if ctde else (net.forward_critic if critic else net)  # type: ignore[attr-defined]
     return torch.compile(target, dynamic=True, backend=backend)
 
