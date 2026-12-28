@@ -494,3 +494,149 @@ def test_microstepper_graph_budget_reset_and_oom_fallback(monkeypatch: pytest.Mo
     assert body_calls == [fake_res]
     assert ms.stats()["eager_fallbacks"] == 1
     assert ms.stats()["live_graphs"] == 0
+
+
+@pytest.mark.skipif(not (HOST_DLL.is_file() and PARTNER_MANIFEST.is_file()), reason="host/partner pool missing")
+def test_partner_pool_batched_parity_cpu():
+    from spire.actor import Actor, ActorConfig, EpisodeDist, EpisodeSampler, _Env
+    from spire.partner_pool import PartnerConfig, make_partner_cycle_ban
+
+    vocab = Vocab.load(VOCAB_PATH)
+    pool = PartnerPool(
+        PARTNER_MANIFEST,
+        characters=("IRONCLAD", "SILENT"),
+        device="cpu",
+        use_bf16=False,
+        vocab_path=VOCAB_PATH,
+        catalog_path=CATALOG_PATH,
+        allow_calc6r6=True,
+    )
+    frames = [f for f in _collect_2p_frames(vocab, ("IRONCLAD", "SILENT"), max_steps=60) if f.msg_type == 1][:8]
+    assert len(frames) >= 4
+    # Include forced 1-action frame coverage check if present; always verify mixed batch parity with CycleBan.
+    cbs_seq = [make_partner_cycle_ban(vocab) for _ in frames]
+    cbs_bat = [make_partner_cycle_ban(vocab) for _ in frames]
+    seq_res = [
+        pool.act_with_meta("SILENT", f, cycle_ban=cb, temperature=0.0)
+        for f, cb in zip(frames, cbs_seq)
+    ]
+    bat_res = pool.act_batch_with_meta("SILENT", frames, cycle_bans=cbs_bat, temperature=0.0, need_meta=True)
+    assert len(bat_res) == len(seq_res)
+    for (a_s, m_s), (a_b, m_b), cb_s, cb_b in zip(seq_res, bat_res, cbs_seq, cbs_bat):
+        assert a_b == a_s
+        assert cb_b.active_bans == cb_s.active_bans
+        assert set(m_b.keys()) == set(m_s.keys())
+        for k in m_s:
+            assert abs(m_b[k] - m_s[k]) <= 1e-4, f"meta[{k}] mismatch: {m_b[k]} vs {m_s[k]}"
+
+    # Actor queue + _flush_partner end-to-end check without requiring a live learner.
+    sent: list[tuple[int, int]] = []
+
+    class _StubHost:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.generation = 1
+            self.pending = sh.Pending.NONE
+
+        def route(self, _cb):
+            pass
+
+        def reply_timeout(self) -> float:
+            return 0.0
+
+        def send_step(self, action: int) -> None:
+            sent.append((self.idx, int(action)))
+
+    actor = object.__new__(Actor)
+    actor.partner_pool = pool
+    actor.partner_cfg = PartnerConfig(manifest=str(PARTNER_MANIFEST), main_character="IRONCLAD", temperature=0.0)
+    actor._partner_rng = np.random.default_rng(7)
+    actor.ctde = True
+    actor.partner_decisions = 0
+    actor._busy = set()
+    actor._partner_ready = []
+    from spire.actor import STAGES
+    from spire.metrics import StageClock
+
+    actor.clock = StageClock(STAGES)
+    actor._retire = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected retire"))
+    actor._fail_episode = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected fail"))
+
+    partner_frame = next(f for f in frames if int(f.gvals[G.ACTING_SEAT]) == 1 and int(f.n_actions) > 1)
+    env0 = _Env(0, 0, _StubHost(0), None, None)
+    env0.main_seat = 0
+    env0.seat_chars = ("IRONCLAD", "SILENT")
+    env0.partner_cycles = {1: make_partner_cycle_ban(vocab)}
+    env0.frame = partner_frame
+    env0.partner_snap = None
+    assert actor._maybe_step_partner(env0, partner_frame) is True
+    assert len(actor._partner_ready) == 1
+    assert actor.partner_decisions == 0
+    actor._flush_partner()
+    assert len(actor._partner_ready) == 0
+    assert actor.partner_decisions == 1
+    assert len(sent) == 1 and sent[0][0] == 0
+    assert env0.partner_snap is not None and env0.frame is None
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and HOST_DLL.is_file() and PARTNER_MANIFEST.is_file()),
+    reason="CUDA / host / partner pool missing",
+)
+def test_partner_pool_cuda_graphs_and_vram_guard():
+    vocab = Vocab.load(VOCAB_PATH)
+    frames = [
+        f for f in _collect_2p_frames(vocab, ("IRONCLAD", "DEFECT"), max_steps=60)
+        if f.msg_type == 1 and int(f.n_actions) > 1
+    ][:6]
+    assert len(frames) >= 2
+
+    pool_eager = PartnerPool(
+        PARTNER_MANIFEST,
+        characters=("IRONCLAD", "DEFECT"),
+        device="cuda:0",
+        use_bf16=True,
+        vocab_path=VOCAB_PATH,
+        catalog_path=CATALOG_PATH,
+        allow_calc6r6=True,
+        use_graphs=False,
+    )
+    pool_graph = PartnerPool(
+        PARTNER_MANIFEST,
+        characters=("IRONCLAD", "DEFECT"),
+        device="cuda:0",
+        use_bf16=True,
+        vocab_path=VOCAB_PATH,
+        catalog_path=CATALOG_PATH,
+        allow_calc6r6=True,
+        use_graphs=True,
+        max_graphs_per_char=4,
+        graph_min_free_mb=256,
+    )
+    assert pool_graph._runners["IRONCLAD"].pool is pool_graph._runners["DEFECT"].pool
+    assert pool_graph._runners["IRONCLAD"].pool is pool_graph._graph_pool
+
+    res_eager = pool_eager.act_batch_with_meta("DEFECT", frames, temperature=0.0, need_meta=True)
+    res_graph = pool_graph.act_batch_with_meta("DEFECT", frames, temperature=0.0, need_meta=True)
+    assert pool_graph._runners["DEFECT"].captures >= 1
+    for (a_e, m_e), (a_g, m_g) in zip(res_eager, res_graph):
+        assert a_g == a_e
+        assert abs(m_g["value"] - m_e["value"]) <= 0.05
+        assert abs(m_g["pwin"] - m_e["pwin"]) <= 0.05
+
+    # High min_free_mb must bypass capture cleanly with zero graphs captured.
+    pool_guard = PartnerPool(
+        PARTNER_MANIFEST,
+        characters=("IRONCLAD",),
+        device="cuda:0",
+        use_bf16=True,
+        vocab_path=VOCAB_PATH,
+        catalog_path=CATALOG_PATH,
+        allow_calc6r6=True,
+        use_graphs=True,
+        graph_min_free_mb=999999,
+    )
+    res_guard = pool_guard.act_batch_with_meta("IRONCLAD", frames, temperature=0.0, need_meta=True)
+    assert len(res_guard) == len(frames)
+    assert pool_guard._runners["IRONCLAD"].captures == 0
+    assert len(pool_guard._runners["IRONCLAD"].graphs) == 0

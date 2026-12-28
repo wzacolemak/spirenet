@@ -2232,7 +2232,8 @@ class GraphRunner:
     def __init__(self, net: SpireNet, tokenizer: Tokenizer, *, max_graphs: int = 32,
                  dtype: torch.dtype = torch.bfloat16, critic: bool = False,
                  critic_forward: Callable[[Batch, Tensor], dict[str, Tensor]] | None = None,
-                 include_pwin: bool = False, ctde: bool = False) -> None:
+                 include_pwin: bool = False, ctde: bool = False,
+                 pool: Any = None, min_free_mb: int = 0) -> None:
         """``critic=True`` (a critic run's training actor): the graphs run ``forward_critic`` on the batch's ``crit``
         and the packed readback row is ``logits | value | vc[3]``; else ``forward`` (the tower is not in the graph).
         ``ctde=True``: the graphs run ``forward_ctde`` on ``priv_ally`` and append ``ctde_value``.
@@ -2241,6 +2242,7 @@ class GraphRunner:
         ``critic_forward`` (critic only): the callable the graphs run instead of ``net.forward_critic`` - its
         ``torch.compile`` (tree p7)."""
         self.net, self.tok, self.dtype, self.max_graphs = net, tokenizer, dtype, max_graphs
+        self.min_free_mb = int(min_free_mb)
         orig_net = getattr(net, "_orig_mod", net)
         assert not (critic and ctde), "GraphRunner: critic and ctde are mutually exclusive"
         assert not critic or net.critic is not None, "GraphRunner(critic=True) needs a network with model.critic"
@@ -2269,7 +2271,7 @@ class GraphRunner:
         self.device = next(net.parameters()).device
         if self.device.type != "cuda":
             raise ValueError("GraphRunner needs a CUDA model")
-        self.pool = torch.cuda.graph_pool_handle()
+        self.pool = pool if pool is not None else torch.cuda.graph_pool_handle()
         # Keep one tiny graph in the pool for the runner's lifetime: if every graph of a private pool is
         # destroyed (e.g. the only graph replaced by a grown shape), the pool's use count drops to zero
         # and the next capture into it trips an internal allocator assert (torch 2.11).
@@ -2299,13 +2301,32 @@ class GraphRunner:
         return BatchShape(_pow2(s.batch, 8), s.tokens, _pow2(s.actions, 8), _round_dim_graph(s.kids, 64),
                           _round_dim_graph(s.vars, 64), _round_dim_graph(s.edges, 64), _round_dim_graph(s.rows, 256))
 
+    def _can_capture(self) -> bool:
+        if self.min_free_mb <= 0:
+            return True
+        free_bytes, _ = torch.cuda.mem_get_info(self.device)
+        return free_bytes >= self.min_free_mb * 1024 * 1024
+
+    def _reset_graphs(self, evicted: Sequence[_Graph]) -> None:
+        if not evicted:
+            return
+        torch.cuda.current_stream(self.device).synchronize()
+        for g in evicted:
+            g.graph.reset()
+
     def clear(self) -> None:
+        evicted = list(self.graphs.values())
         self.graphs.clear()
+        self._reset_graphs(evicted)
 
     def drop_shape(self, shape: BatchShape) -> None:
         """Evict all captured graphs (across all fast-path flag modes) for a superseded ``shape``."""
+        evicted: list[_Graph] = []
         for k in [k for k in self.graphs if k == shape or (isinstance(k, tuple) and k[0] == shape)]:
-            self.graphs.pop(k, None)
+            g = self.graphs.pop(k, None)
+            if g is not None:
+                evicted.append(g)
+        self._reset_graphs(evicted)
 
     def _net(self, inputs: Batch, flags: BatchFastFlags = FULL_FAST_FLAGS) -> dict[str, Tensor]:
         if self.critic:
@@ -2347,8 +2368,12 @@ class GraphRunner:
         replay costs one host->device copy instead of one per tensor. Returns the first ``n`` rows
         of the static ``(B, A + 1)`` output ``logits | value`` (``critic``: ``(B, A + 4)`` = ``logits | value | vc``;
         fp32; concatenated inside the graph; valid until the next replay of any graph)."""
-        # Rare CRYSTAL batches (~0.05% of frames) bypass CUDA-graph capture to avoid wasting VRAM / evicting hot graphs.
-        if self._fwd_takes_flags and self._has_crystal_mod and flags.has_crystal:
+        key = self._graph_key(shape, flags)
+        g = self.graphs.get(key)
+        # Rare CRYSTAL batches (~0.05% of frames) or low-VRAM states bypass CUDA-graph capture to avoid OOM / eviction.
+        if (self._fwd_takes_flags and self._has_crystal_mod and flags.has_crystal) or (
+            (g is None or g.packed is None) and not self._can_capture()
+        ):
             size = int(host.numel())
             if self._eager_buf is None or int(self._eager_buf.numel()) < size:
                 self._eager_buf = torch.empty(size, dtype=torch.uint8, device=self.device)
@@ -2362,8 +2387,6 @@ class GraphRunner:
             with CAPTURE_LOCK, torch.autocast("cuda", dtype=self.dtype, cache_enabled=False):
                 outputs = self._net(inputs, flags)
                 return self._pack_lv(outputs)[:n]
-        key = self._graph_key(shape, flags)
-        g = self.graphs.get(key)
         if g is None or g.packed is None:
             g = self._capture(shape, packed=host, flags=key[1])
         else:
@@ -2390,13 +2413,15 @@ class GraphRunner:
         """Replay (capturing on first use) the graph of ``(shape, flags)`` on a batch collated with
         ``shape=shape``; outputs of the first ``n`` samples. ``clone=False`` returns views of the
         graph's static outputs, valid only until the next replay of any graph."""
-        if self._fwd_takes_flags and self._has_crystal_mod and flags.has_crystal:
+        key = self._graph_key(shape, flags)
+        g = self.graphs.get(key)
+        if (self._fwd_takes_flags and self._has_crystal_mod and flags.has_crystal) or (
+            g is None and not self._can_capture()
+        ):
             inputs = {k: v.to(self.device, non_blocking=True) for k, v in batch.items()}
             with CAPTURE_LOCK, torch.autocast("cuda", dtype=self.dtype, cache_enabled=False):
                 outputs = self._net(inputs, flags)
             return {k: v[:n].clone() if clone else v[:n] for k, v in outputs.items()}
-        key = self._graph_key(shape, flags)
-        g = self.graphs.get(key)
         if g is None:
             g = self._capture(shape, batch, flags=key[1])
         else:
@@ -2459,8 +2484,11 @@ class GraphRunner:
         key = self._graph_key(shape, flags)
         self.graphs[key] = g
         self.captures += 1
+        evicted: list[_Graph] = []
         while len(self.graphs) > self.max_graphs:
-            self.graphs.popitem(last=False)
+            _, old = self.graphs.popitem(last=False)
+            evicted.append(old)
+        self._reset_graphs(evicted)
         return g
 
 

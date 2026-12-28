@@ -17,6 +17,7 @@ import numpy as np
 import torch
 
 from .cycle import CycleBan
+from .model import GraphRunner, batch_fast_flags_from_samples
 from .proto import Frame
 from .removal import load_rule
 from .schema import ResetFlag
@@ -29,6 +30,10 @@ DEFAULT_CATALOG = Path("/home/colemak/projects/spire2advisor/spirenet-2p/host/vo
 DEFAULT_REMOVAL_RATINGS = Path("/home/colemak/projects/spire2advisor/spirenet-2p/py/configs/removal-ratings-v01150.json")
 EXTRA_TOKEN_BUCKETS: tuple[int, ...] = (512, 640, 768)
 ASK_EVERY_SEAT_BIT = 1 << 6  # erratum H5 bit 6: each seat casts its own map/shared-event vote
+_PARTNER_GRAPH_MAX_BATCH = 8
+_PARTNER_EAGER_MAX_BATCH = 16
+_PARTNER_MAX_GRAPHS_PER_CHAR = 12
+_PARTNER_GRAPH_MIN_FREE_MB = 5120
 
 
 @dataclass(frozen=True)
@@ -116,6 +121,9 @@ class PartnerPool:
         vocab_path: str | Path = DEFAULT_VOCAB,
         catalog_path: str | Path = DEFAULT_CATALOG,
         allow_calc6r6: bool = False,
+        use_graphs: bool = True,
+        max_graphs_per_char: int = _PARTNER_MAX_GRAPHS_PER_CHAR,
+        graph_min_free_mb: int = _PARTNER_GRAPH_MIN_FREE_MB,
     ) -> None:
         self.manifest_path = Path(manifest_path)
         self.vocab_path = Path(vocab_path)
@@ -123,6 +131,9 @@ class PartnerPool:
         self.device = torch.device(device)
         self.use_bf16 = (self.device.type == "cuda") if use_bf16 is None else bool(use_bf16)
         self.allow_calc6r6 = bool(allow_calc6r6)
+        self.use_graphs = bool(use_graphs and self.device.type == "cuda")
+        self.max_graphs_per_char = int(max_graphs_per_char)
+        self.graph_min_free_mb = int(graph_min_free_mb)
         self.vocab = Vocab.load(self.vocab_path)
 
         raw_manifest: Mapping[str, dict] = json.loads(self.manifest_path.read_text(encoding="utf-8"))
@@ -140,6 +151,9 @@ class PartnerPool:
         from .evalpanel import load_policy_net
 
         self._models: dict[str, tuple[torch.nn.Module, Tokenizer, int]] = {}
+        self._graph_pool = torch.cuda.graph_pool_handle() if self.use_graphs else None
+        self._runners: dict[str, GraphRunner] = {}
+        graph_dtype = torch.bfloat16 if self.use_bf16 else torch.float32
         for char in selected:
             entry = self.manifest[char]
             ckpt_path = Path(entry["path"])
@@ -155,6 +169,15 @@ class PartnerPool:
                 p.requires_grad_(False)
             tok = _extend_buckets(tok, self.vocab, allow_calc6r6=self.allow_calc6r6)
             self._models[char] = (net, tok, ver)
+            if self.use_graphs:
+                self._runners[char] = GraphRunner(
+                    net,
+                    tok,
+                    max_graphs=self.max_graphs_per_char,
+                    dtype=graph_dtype,
+                    pool=self._graph_pool,
+                    min_free_mb=self.graph_min_free_mb,
+                )
 
     @property
     def characters(self) -> tuple[str, ...]:
@@ -199,92 +222,174 @@ class PartnerPool:
         On forced single-action frames (``n_actions == 1``), skips the forward pass and returns
         ``{"has_net": 0.0}``.
         """
+        return self.act_batch_with_meta(
+            char_name,
+            (frame,),
+            cycle_bans=(cycle_ban,),
+            rng=rng,
+            temperature=temperature,
+            need_meta=True,
+        )[0]
+
+    def act_batch_with_meta(
+        self,
+        char_name: str,
+        frames: Sequence[Frame],
+        *,
+        cycle_bans: Sequence[CycleBan | None] | None = None,
+        rng: np.random.Generator | None = None,
+        temperature: float = 0.0,
+        need_meta: bool = True,
+    ) -> list[tuple[int, dict[str, float]]]:
+        """Batched per-character partner inference using bucket grouping and optional CUDA Graphs."""
+        if not frames:
+            return []
         key = char_name.upper()
         if key not in self._models:
             raise KeyError(f"character {char_name!r} is not loaded in PartnerPool ({self.characters})")
-        n_actions = int(frame.n_actions)
-        if n_actions <= 0:
-            raise ValueError(f"OBS frame has no legal actions (n_actions={n_actions})")
+        if cycle_bans is not None and len(cycle_bans) != len(frames):
+            raise ValueError(f"cycle_bans length {len(cycle_bans)} != frames length {len(frames)}")
+        for fr in frames:
+            if int(fr.n_actions) <= 0:
+                raise ValueError(f"OBS frame has no legal actions (n_actions={int(fr.n_actions)})")
 
         net, tok, _ = self._models[key]
-        sample = None
-        if cycle_ban is not None:
-            sample = tok.encode(frame)
-            cycle_ban.observe(frame, sample)
+        runner = self._runners.get(key)
+        enc = tok.encode_batch(frames, sort=False)
+        samples = enc.samples()
+        cbs: list[CycleBan | None] = list(cycle_bans) if cycle_bans is not None else [None] * len(frames)
 
-        if n_actions == 1:
-            if cycle_ban is not None:
-                cycle_ban.record(frame, 0)
-            return 0, {"has_net": 0.0}
-
-        if sample is None:
-            sample = tok.encode(frame)
-        batch = batch_to(tok.collate((sample,)), self.device, non_blocking=False)
-
-        with torch.inference_mode():
-            if self.device.type == "cuda" and self.use_bf16:
-                with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
-                    out = net(batch)
+        results: list[tuple[int, dict[str, float]] | None] = [None] * len(frames)
+        active: list[int] = []
+        for i, (fr, cb) in enumerate(zip(frames, cbs)):
+            if cb is not None:
+                cb.observe(fr, samples[i])
+            if int(fr.n_actions) == 1:
+                if cb is not None:
+                    cb.record(fr, 0)
+                results[i] = (0, {"has_net": 0.0})
             else:
-                out = net(batch)
-            logits_t = out["logits"][0, :n_actions].float()
-            val_f = float(out["value"][0].float().item())
-            pwin_f = float(torch.sigmoid(out["pwin_logit"][0].float()).item())
-            floors_f = float(out["floors_pred"][0].float().item())
-            hp_pred_f = float(out["hp_pred"][0].float().item())
+                active.append(i)
 
-        logits = logits_t.cpu().numpy()
-        if not np.all(np.isfinite(logits)):
-            finite = np.isfinite(logits)
-            if not finite.any():
-                raise RuntimeError(f"non-finite logits for all {n_actions} legal actions ({key})")
-            logits = np.where(finite, logits, -1e30)
+        if not active:
+            return [r for r in results if r is not None]
 
-        if cycle_ban is not None and cycle_ban.active_bans:
-            masked = logits.copy()
-            for b in cycle_ban.active_bans:
-                if 0 <= b < n_actions:
-                    masked[b] = -np.inf
-            if np.any(np.isfinite(masked)):
-                logits = masked
+        buckets = tok.bucket_of(enc.n_tokens)
+        by_bucket: dict[int, list[int]] = {}
+        for i in active:
+            by_bucket.setdefault(int(buckets[i]), []).append(i)
 
-        finite_mask = np.isfinite(logits)
-        n_fin = int(finite_mask.sum())
-        if n_fin > 1:
-            z = np.where(finite_mask, logits - float(np.max(logits[finite_mask])), -np.inf)
-            ez = np.where(finite_mask, np.exp(z), 0.0)
-            ez_sum = float(ez.sum())
-            if np.isfinite(ez_sum) and ez_sum > 0.0:
-                p_ent = ez[finite_mask] / ez_sum
-                h_val = float(-np.sum(p_ent * np.log(np.maximum(p_ent, 1e-12))))
-                norm_ent = float(np.clip(h_val / math.log(float(n_fin)), 0.0, 1.0))
-            else:
-                norm_ent = 0.0
-        else:
-            norm_ent = 0.0
+        max_bs = _PARTNER_GRAPH_MAX_BATCH if runner is not None else _PARTNER_EAGER_MAX_BATCH
+        gen = rng if rng is not None else np.random.default_rng()
+        for bucket_indices in by_bucket.values():
+            for off in range(0, len(bucket_indices), max_bs):
+                chunk_idx = bucket_indices[off : off + max_bs]
+                sub_samples = [samples[i] for i in chunk_idx]
+                n = len(sub_samples)
+                flags = batch_fast_flags_from_samples(sub_samples, tok.layout)
 
-        if temperature <= 0.0:
-            action = int(np.argmax(logits))
-        else:
-            scaled = logits / float(temperature)
-            scaled -= np.max(scaled)
-            probs = np.exp(scaled)
-            total = float(probs.sum())
-            if not np.isfinite(total) or total <= 0.0:
-                action = int(np.argmax(logits))
-            else:
-                probs /= total
-                gen = rng if rng is not None else np.random.default_rng()
-                action = int(gen.choice(n_actions, p=probs))
+                out: Mapping[str, torch.Tensor] | None = None
+                if runner is not None:
+                    shape = runner.shape_for(sub_samples)
+                    batch_cpu = tok.collate(sub_samples, shape=shape)
+                    try:
+                        out = runner.run(batch_cpu, shape, n, clone=False, flags=flags)
+                    except RuntimeError as e:
+                        if isinstance(e, torch.cuda.OutOfMemoryError) or "out of memory" in str(e).lower():
+                            torch.cuda.empty_cache()
+                            out = None
+                        else:
+                            raise
 
-        if cycle_ban is not None:
-            cycle_ban.record(frame, action)
-        meta = {
-            "has_net": 1.0,
-            "value": val_f if math.isfinite(val_f) else 0.0,
-            "pwin": pwin_f if math.isfinite(pwin_f) else 0.5,
-            "floors": floors_f if math.isfinite(floors_f) else 0.0,
-            "hp_pred": hp_pred_f if math.isfinite(hp_pred_f) else 0.0,
-            "norm_ent": norm_ent if math.isfinite(norm_ent) else 0.0,
-        }
-        return action, meta
+                if out is None:
+                    batch = batch_to(tok.collate(sub_samples), self.device, non_blocking=False)
+                    with torch.inference_mode():
+                        if self.device.type == "cuda" and self.use_bf16:
+                            with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                                out = net(batch, flags=flags)
+                        else:
+                            out = net(batch, flags=flags)
+
+                logits_np = out["logits"][:n].float().cpu().numpy()
+                if need_meta:
+                    scalars_np = (
+                        torch.stack(
+                            (
+                                out["value"][:n].float(),
+                                torch.sigmoid(out["pwin_logit"][:n].float()),
+                                out["floors_pred"][:n].float(),
+                                out["hp_pred"][:n].float(),
+                            ),
+                            dim=1,
+                        )
+                        .cpu()
+                        .numpy()
+                    )
+                else:
+                    scalars_np = None
+
+                for r, orig_i in enumerate(chunk_idx):
+                    fr = frames[orig_i]
+                    cb = cbs[orig_i]
+                    n_actions = int(fr.n_actions)
+                    logits = logits_np[r, :n_actions].copy()
+                    if not np.all(np.isfinite(logits)):
+                        finite = np.isfinite(logits)
+                        if not finite.any():
+                            raise RuntimeError(f"non-finite logits for all {n_actions} legal actions ({key})")
+                        logits = np.where(finite, logits, -1e30)
+
+                    if cb is not None and cb.active_bans:
+                        masked = logits.copy()
+                        for b in cb.active_bans:
+                            if 0 <= b < n_actions:
+                                masked[b] = -np.inf
+                        if np.any(np.isfinite(masked)):
+                            logits = masked
+
+                    norm_ent = 0.0
+                    if need_meta:
+                        finite_mask = np.isfinite(logits)
+                        n_fin = int(finite_mask.sum())
+                        if n_fin > 1:
+                            z = np.where(finite_mask, logits - float(np.max(logits[finite_mask])), -np.inf)
+                            ez = np.where(finite_mask, np.exp(z), 0.0)
+                            ez_sum = float(ez.sum())
+                            if np.isfinite(ez_sum) and ez_sum > 0.0:
+                                p_ent = ez[finite_mask] / ez_sum
+                                h_val = float(-np.sum(p_ent * np.log(np.maximum(p_ent, 1e-12))))
+                                norm_ent = float(np.clip(h_val / math.log(float(n_fin)), 0.0, 1.0))
+
+                    if temperature <= 0.0:
+                        action = int(np.argmax(logits))
+                    else:
+                        scaled = logits / float(temperature)
+                        scaled -= np.max(scaled)
+                        probs = np.exp(scaled)
+                        total = float(probs.sum())
+                        if not np.isfinite(total) or total <= 0.0:
+                            action = int(np.argmax(logits))
+                        else:
+                            probs /= total
+                            action = int(gen.choice(n_actions, p=probs))
+
+                    if cb is not None:
+                        cb.record(fr, action)
+                    if scalars_np is not None:
+                        val_f = float(scalars_np[r, 0])
+                        pwin_f = float(scalars_np[r, 1])
+                        floors_f = float(scalars_np[r, 2])
+                        hp_pred_f = float(scalars_np[r, 3])
+                        meta = {
+                            "has_net": 1.0,
+                            "value": val_f if math.isfinite(val_f) else 0.0,
+                            "pwin": pwin_f if math.isfinite(pwin_f) else 0.5,
+                            "floors": floors_f if math.isfinite(floors_f) else 0.0,
+                            "hp_pred": hp_pred_f if math.isfinite(hp_pred_f) else 0.0,
+                            "norm_ent": norm_ent if math.isfinite(norm_ent) else 0.0,
+                        }
+                    else:
+                        meta = {"has_net": 1.0}
+                    results[orig_i] = (action, meta)
+
+        return [r for r in results if r is not None]

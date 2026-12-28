@@ -1591,6 +1591,7 @@ class Actor:
         for env in self.envs:  # pipe transport: replies are handled inside PipeMux.poll, no queue
             env.host.route(self._direct(env.idx) if self.mux is not None else self._sink(env.idx))
         self.ready: list[_Env] = []
+        self._partner_ready: list[tuple[_Env, int, Frame]] = []
         self.inflight: deque[_Batch] = deque()
         self._busy: set[int] = set()  # envs whose host owes a reply
         self.clock = StageClock(STAGES)
@@ -1682,22 +1683,32 @@ class Actor:
         spin = cfg.spin_wait and not any(getattr(e.host, "reader_threads", False) for e in self.envs)
         yield_gil = cfg.yield_gil
         ready_since = 0
+        partner_ready_since = 0
         try:
             while True:
                 t_it = time.perf_counter_ns()
                 if stop() or (max_decisions is not None and self.counters.decisions >= max_decisions) or \
                         (t_end is not None and time.monotonic() >= t_end):
                     break
-                if not (self.ready or self.inflight or self._busy) and \
+                if not (self.ready or self._partner_ready or self.inflight or self._busy) and \
                         (self.source.exhausted or all(e.dead for e in self.envs)):
                     break
                 had_ready = bool(self.ready)
-                if self.inflight or (had_ready and spin):
+                had_partner = bool(self._partner_ready)
+                if self.inflight or ((had_ready or had_partner) and spin):
                     # sub-millisecond scheduling: a blocking wait on Windows sleeps to the next timer tick
                     # (1-15.6 ms), so batching waits and device waits poll instead of blocking
                     timeout = 0.0
-                elif had_ready:
-                    timeout = max(0.0, (ready_since + max_wait - time.perf_counter_ns()) / 1e9) if self._busy else 0.0
+                elif had_ready or had_partner:
+                    if self._busy:
+                        deadlines = []
+                        if had_ready:
+                            deadlines.append(ready_since + max_wait)
+                        if had_partner:
+                            deadlines.append(partner_ready_since + max_wait)
+                        timeout = max(0.0, (min(deadlines) - time.perf_counter_ns()) / 1e9)
+                    else:
+                        timeout = 0.0
                 else:
                     timeout = cfg.deadline_interval
                 got = self._pump(timeout)
@@ -1721,6 +1732,13 @@ class Actor:
                     if len(self.inflight) < cfg.max_inflight and (
                             len(self.ready) >= cfg.max_batch or now - ready_since >= max_wait or not self._busy):
                         self._launch()
+                        got = worked = True
+                if self._partner_ready and not self._throttled:
+                    now = time.perf_counter_ns()
+                    if not had_partner:
+                        partner_ready_since = now
+                    if len(self._partner_ready) >= cfg.max_batch or now - partner_ready_since >= max_wait or not self._busy:
+                        self._flush_partner()
                         got = worked = True
                 # Finish the oldest batch group by group (in launch order) as each group is done, or
                 # block when there is nothing else to do: the hosts of a finished group get their
@@ -1927,7 +1945,7 @@ class Actor:
         self.ready.append(env)
 
     def _maybe_step_partner(self, env: _Env, f: Frame) -> bool:
-        """If ``f`` belongs to a frozen partner seat, act locally and bypass RolloutStore."""
+        """If ``f`` belongs to a frozen partner seat, step forced frames immediately or queue for batching."""
         if self.partner_pool is None or self.partner_cfg is None or env.main_seat < 0:
             return False
         acting = int(f.gvals[G.ACTING_SEAT])
@@ -1936,42 +1954,83 @@ class Actor:
         assert 0 <= acting < len(env.seat_chars), f"partner acting_seat {acting} out of bounds for {env.seat_chars}"
         cb = env.partner_cycles.get(acting)
         assert cb is not None, f"missing partner CycleBan for seat {acting}"
-        if self.ctde:
-            action, meta = self.partner_pool.act_with_meta(
-                env.seat_chars[acting],
-                f,
-                cycle_ban=cb,
-                rng=self._partner_rng,
-                temperature=self.partner_cfg.temperature,
-            )
-            env.partner_snap = extract_partner_priv_snapshot(
-                f,
-                meta,
-                action,
-                prev_v=None if env.partner_snap is None else env.partner_snap.partner_v,
-            )
+        if int(f.n_actions) == 1:
+            tok = self.partner_pool.tokenizer(env.seat_chars[acting])
+            sample = tok.encode(f)
+            cb.observe(f, sample)
+            cb.record(f, 0)
+            if self.ctde:
+                env.partner_snap = extract_partner_priv_snapshot(
+                    f,
+                    {"has_net": 0.0},
+                    0,
+                    prev_v=None if env.partner_snap is None else env.partner_snap.partner_v,
+                )
+            env.frame = None
+            try:
+                env.host.send_step(0)
+            except HostUnrecoverable as e:
+                self._retire(env, e)
+                return True
+            except HostError as e:
+                self._fail_episode(env, "lost", e)
+                return True
+            env.t_sent = time.perf_counter_ns()
+            env.deadline = _deadline(env.host)
+            self._busy.add(env.idx)
+            self.partner_decisions += 1
+            return True
+        self._partner_ready.append((env, acting, f))
+        if env.host.pending == _PENDING_NONE:
+            self._busy.discard(env.idx)
         else:
-            action = self.partner_pool.act(
-                env.seat_chars[acting],
-                f,
-                cycle_ban=cb,
+            self._busy.add(env.idx)
+        return True
+
+    def _flush_partner(self) -> None:
+        """Run batched frozen-partner inference grouped by character and send resulting steps."""
+        if not self._partner_ready or self.partner_pool is None or self.partner_cfg is None:
+            return
+        items, self._partner_ready = self._partner_ready, []
+        live = [(env, acting, f) for env, acting, f in items if not env.dead and env.frame is f]
+        if not live:
+            return
+        t0 = time.perf_counter_ns()
+        by_char: dict[str, list[tuple[_Env, int, Frame]]] = {}
+        for item in live:
+            env, acting, _ = item
+            by_char.setdefault(env.seat_chars[acting].upper(), []).append(item)
+        for char_name, group in by_char.items():
+            results = self.partner_pool.act_batch_with_meta(
+                char_name,
+                [f for _, _, f in group],
+                cycle_bans=[env.partner_cycles[acting] for env, acting, _ in group],
                 rng=self._partner_rng,
                 temperature=self.partner_cfg.temperature,
+                need_meta=self.ctde,
             )
-        env.frame = None
-        try:
-            env.host.send_step(action)
-        except HostUnrecoverable as e:
-            self._retire(env, e)
-            return True
-        except HostError as e:
-            self._fail_episode(env, "lost", e)
-            return True
-        env.t_sent = time.perf_counter_ns()
-        env.deadline = _deadline(env.host)
-        self._busy.add(env.idx)
-        self.partner_decisions += 1
-        return True
+            for (env, _acting, f), (action, meta) in zip(group, results):
+                if self.ctde:
+                    env.partner_snap = extract_partner_priv_snapshot(
+                        f,
+                        meta,
+                        action,
+                        prev_v=None if env.partner_snap is None else env.partner_snap.partner_v,
+                    )
+                env.frame = None
+                try:
+                    env.host.send_step(action)
+                except HostUnrecoverable as e:
+                    self._retire(env, e)
+                    continue
+                except HostError as e:
+                    self._fail_episode(env, "lost", e)
+                    continue
+                env.t_sent = time.perf_counter_ns()
+                env.deadline = _deadline(env.host)
+                self._busy.add(env.idx)
+                self.partner_decisions += 1
+        self.clock.add(_INFER, time.perf_counter_ns() - t0)
 
     def _pile_cap(self, env: _Env, f: Frame) -> bool:
         """End the episode at decision frame ``f`` if a seat's combat piles exceed ``cfg.pile_cap``; True if it did.
