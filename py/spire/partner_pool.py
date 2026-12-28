@@ -21,7 +21,7 @@ from .model import GraphRunner, batch_fast_flags_from_samples
 from .proto import Frame
 from .removal import load_rule
 from .schema import ResetFlag
-from .tokenize import Tokenizer, batch_to
+from .tokenize import BatchShape, Sample, Tokenizer, batch_to
 from .vocab import Vocab
 
 DEFAULT_MANIFEST = Path("/home/colemak/projects/spire2advisor/checkpoints/partner_pool_v01150.json")
@@ -30,10 +30,18 @@ DEFAULT_CATALOG = Path("/home/colemak/projects/spire2advisor/spirenet-2p/host/vo
 DEFAULT_REMOVAL_RATINGS = Path("/home/colemak/projects/spire2advisor/spirenet-2p/py/configs/removal-ratings-v01150.json")
 EXTRA_TOKEN_BUCKETS: tuple[int, ...] = (512, 640, 768)
 ASK_EVERY_SEAT_BIT = 1 << 6  # erratum H5 bit 6: each seat casts its own map/shared-event vote
-_PARTNER_GRAPH_MAX_BATCH = 8
+_PARTNER_GRAPH_MAX_BATCH = 16
 _PARTNER_EAGER_MAX_BATCH = 16
-_PARTNER_MAX_GRAPHS_PER_CHAR = 12
+_PARTNER_MAX_GRAPHS_PER_CHAR = 16
 _PARTNER_GRAPH_MIN_FREE_MB = 5120
+_PARTNER_COARSE_TOKENS: tuple[int, ...] = (64, 192, 384, 512, 768)
+
+
+def _coarse_partner_tokens(t: int) -> int:
+    for b in _PARTNER_COARSE_TOKENS:
+        if t <= b:
+            return b
+    return t
 
 
 @dataclass(frozen=True)
@@ -153,6 +161,7 @@ class PartnerPool:
         self._models: dict[str, tuple[torch.nn.Module, Tokenizer, int]] = {}
         self._graph_pool = torch.cuda.graph_pool_handle() if self.use_graphs else None
         self._runners: dict[str, GraphRunner] = {}
+        self._caps: dict[str, dict[tuple[int, int], BatchShape]] = {c: {} for c in selected} if self.use_graphs else {}
         graph_dtype = torch.bfloat16 if self.use_bf16 else torch.float32
         for char in selected:
             entry = self.manifest[char]
@@ -185,6 +194,27 @@ class PartnerPool:
 
     def tokenizer(self, char_name: str) -> Tokenizer:
         return self._models[char_name.upper()][1]
+
+    def _grow_shape(self, key: str, runner: GraphRunner, sub_samples: Sequence[Sample]) -> BatchShape:
+        nat = runner.shape_for(sub_samples)
+        need = BatchShape(
+            max(_PARTNER_GRAPH_MAX_BATCH, nat.batch),
+            _coarse_partner_tokens(nat.tokens),
+            nat.actions,
+            nat.kids,
+            nat.vars,
+            nat.edges,
+            nat.rows,
+        )
+        caps = self._caps[key]
+        ck = (need.batch, need.tokens)
+        cap = caps.get(ck)
+        if cap is None or not cap.fits(need):
+            if cap is not None:
+                runner.drop_shape(cap)
+            cap = need if cap is None else BatchShape(*(max(a, b) for a, b in zip(cap.astuple(), need.astuple())))
+            caps[ck] = cap
+        return cap
 
     def version(self, char_name: str) -> int:
         return self._models[char_name.upper()][2]
@@ -277,7 +307,8 @@ class PartnerPool:
         buckets = tok.bucket_of(enc.n_tokens)
         by_bucket: dict[int, list[int]] = {}
         for i in active:
-            by_bucket.setdefault(int(buckets[i]), []).append(i)
+            bk = _coarse_partner_tokens(int(buckets[i])) if runner is not None else int(buckets[i])
+            by_bucket.setdefault(bk, []).append(i)
 
         max_bs = _PARTNER_GRAPH_MAX_BATCH if runner is not None else _PARTNER_EAGER_MAX_BATCH
         gen = rng if rng is not None else np.random.default_rng()
@@ -290,7 +321,7 @@ class PartnerPool:
 
                 out: Mapping[str, torch.Tensor] | None = None
                 if runner is not None:
-                    shape = runner.shape_for(sub_samples)
+                    shape = self._grow_shape(key, runner, sub_samples)
                     batch_cpu = tok.collate(sub_samples, shape=shape)
                     try:
                         out = runner.run(batch_cpu, shape, n, clone=False, flags=flags)

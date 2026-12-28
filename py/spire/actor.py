@@ -763,7 +763,7 @@ class TorchPolicy:
         cap = self._caps.get(key)
         if cap is None or not cap.fits(need):
             if cap is not None:
-                self.runner.graphs.pop(cap, None)
+                self.runner.drop_shape(cap)
                 self._staging.pop(cap, None)
             cap = need if cap is None else BatchShape(*(max(a, b) for a, b in zip(cap.astuple(), need.astuple())))
             self._caps[key] = cap

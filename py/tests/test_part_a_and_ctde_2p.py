@@ -618,9 +618,18 @@ def test_partner_pool_cuda_graphs_and_vram_guard():
 
     res_eager = pool_eager.act_batch_with_meta("DEFECT", frames, temperature=0.0, need_meta=True)
     res_graph = pool_graph.act_batch_with_meta("DEFECT", frames, temperature=0.0, need_meta=True)
-    assert pool_graph._runners["DEFECT"].captures >= 1
-    for (a_e, m_e), (a_g, m_g) in zip(res_eager, res_graph):
-        assert a_g == a_e
+    captures_before = pool_graph._runners["DEFECT"].captures
+    assert captures_before >= 1
+    from spire.partner_pool import _PARTNER_COARSE_TOKENS, _PARTNER_GRAPH_MAX_BATCH
+
+    for k in pool_graph._runners["DEFECT"].graphs:
+        sh = k[0] if isinstance(k, tuple) else k
+        assert sh.batch == _PARTNER_GRAPH_MAX_BATCH
+        assert sh.tokens in _PARTNER_COARSE_TOKENS
+    res_graph2 = pool_graph.act_batch_with_meta("DEFECT", frames, temperature=0.0, need_meta=True)
+    assert pool_graph._runners["DEFECT"].captures == captures_before
+    for (a_e, m_e), (a_g, m_g), (a_g2, _m_g2) in zip(res_eager, res_graph, res_graph2):
+        assert a_g == a_e and a_g2 == a_e
         assert abs(m_g["value"] - m_e["value"]) <= 0.05
         assert abs(m_g["pwin"] - m_e["pwin"]) <= 0.05
 
