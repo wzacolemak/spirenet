@@ -317,8 +317,6 @@ class MicroStepper:
             return
         if getattr(self.device, "type", None) == "cuda":
             torch.cuda.current_stream(self.device).synchronize()
-        for g in graphs.values():
-            g.reset()
         graphs.clear()
 
     def set_teacher(self, teacher: nn.Module | None) -> None:

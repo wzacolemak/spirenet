@@ -440,14 +440,14 @@ def test_microstepper_graph_budget_reset_and_oom_fallback(monkeypatch: pytest.Mo
     ms._res = {}
     ms.cfg = SimpleNamespace(micro_batch=64, micro_tokens=12288)
 
-    # 1) Superseded shape calls g.reset() explicitly on evicted graph
+    # 1) Superseded shape clears evicted graph without calling g.reset() inside a shared pool
     old_shape = BatchShape(8, 64, 8, 64, 64, 64, 256)
     g_old = _FakeGraph()
     ms._caps[(8, 64)] = old_shape
     ms._res[old_shape] = SimpleNamespace(graphs={False: g_old})
     grown = ms.shape_for(BatchShape(8, 64, 16, 64, 64, 64, 256), 64)
     assert grown != old_shape
-    assert g_old.resets == 1
+    assert g_old.resets == 0
     assert old_shape not in ms._res
 
     # 2) Budget cap prevents new captures once _MAX_LIVE_GRAPHS is reached
@@ -747,3 +747,73 @@ def test_torch_policy_launch_encoded_captures_graph():
     out = pol.finish(h)
     assert pol.runner is not None and pol.runner.captures >= 1
     assert out.actions.shape == (len(frames),)
+
+
+def test_compile_no_grad_helper_falls_back_on_sources_error(monkeypatch):
+    import spire.model as sm
+
+    calls = {"comp": 0, "eager": 0}
+
+    def fake_compile(fn, dynamic=True, backend="inductor"):
+        def _comp(x, mode="ok"):
+            calls["comp"] += 1
+            if mode == "sources":
+                raise AssertionError("sources must not be empty for symbol s51")
+            if mode == "other":
+                raise AssertionError("unrelated bug")
+            return fn(x)
+        return _comp
+
+    monkeypatch.setattr(sm.torch, "compile", fake_compile)
+
+    def _eager_fn(x, mode="ok"):
+        calls["eager"] += 1
+        return x + 1
+
+    wrapped = sm._compile_no_grad_helper(_eager_fn, name="_c_test_helper")
+    with pytest.raises(AssertionError, match="unrelated bug"):
+        wrapped(1, mode="other")
+    assert calls == {"comp": 1, "eager": 0}
+
+    with pytest.warns(RuntimeWarning, match="_c_test_helper"):
+        assert wrapped(2, mode="sources") == 3
+    assert calls == {"comp": 2, "eager": 1}
+
+    # Permanent fallback: subsequent calls bypass compiled path entirely.
+    assert wrapped(5, mode="ok") == 6
+    assert calls == {"comp": 2, "eager": 2}
+
+
+def test_torch_policy_eager_uses_no_grad_and_forwards_flags():
+    from spire.actor import TorchPolicy
+    from spire.model import BatchFastFlags
+
+    seen: dict = {}
+
+    class _StubNet(SpireNet):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+
+        def forward(self, batch, *, flags=None):
+            seen["inference_mode"] = torch.is_inference_mode_enabled()
+            seen["grad_enabled"] = torch.is_grad_enabled()
+            seen["flags"] = flags
+            return {
+                "logits": torch.zeros((2, 4), dtype=torch.float32),
+                "value": torch.zeros((2,), dtype=torch.float32),
+            }
+
+    pol = object.__new__(TorchPolicy)
+    pol.net = _StubNet()
+    pol._fwd = pol.net
+    pol.device = torch.device("cpu")
+    pol.dtype = torch.float32
+    pol.cuda = False
+    pol.include_pwin = False
+
+    fl = BatchFastFlags(has_multiseat=False, has_crystal=False, has_map_nodes=False, has_noncombat_macro=False)
+    lv = pol._eager({"dummy": torch.zeros((2, 1))}, None, flags=fl)
+    assert lv.shape == (2, 5)
+    assert seen["inference_mode"] is False
+    assert seen["grad_enabled"] is False
+    assert seen["flags"] == fl

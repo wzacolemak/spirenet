@@ -130,6 +130,9 @@ from .ctde_critic_v1 import (
 from .learner import FileWeightSource, WeightSource
 from .metrics import LONG_EPISODE_DECISIONS, ActionStats, EpisodeRecord, StageClock, canonical_lineup, percentiles
 from .model import (
+    FULL_FAST_FLAGS,
+    BatchFastFlags,
+    CompiledSpireNet,
     GraphRunner,
     PinnedState,
     SpireNet,
@@ -672,6 +675,7 @@ class TorchPolicy:
         # policy compiles its graphs' entry ``forward_critic`` (torch.compile wraps ``forward`` only; tree p7).
         fwd = compile_spire_net(net, ctde=ctde).eval() if compile_model and not critic else net
         critic_fwd = compile_spire_net(net, critic=True).eval() if compile_model and critic else None
+        self._fwd: Any = critic_fwd if critic_fwd is not None else fwd
         self.dtype = dtype
         self.runner = (GraphRunner(fwd, tokenizer, max_graphs=max_graphs, dtype=dtype, critic=critic,  # type: ignore[arg-type]
                                    critic_forward=critic_fwd, include_pwin=include_pwin, ctde=ctde)
@@ -863,7 +867,8 @@ class TorchPolicy:
                              greedy_rows, pot_eps, pot_mask)
         batch = self.tok.collate(samples)
         t1 = time.perf_counter_ns()
-        lv = self._eager(batch, self._crit_rows(crit, n, n), self._priv_rows(priv_ally, n, n))
+        flags = batch_fast_flags_from_samples(samples, self.tok.layout)
+        lv = self._eager(batch, self._crit_rows(crit, n, n), self._priv_rows(priv_ally, n, n), flags=flags)
         na_out = lv.shape[1] - self._n_out
         choices = (sample_choice_keys(samples, self._verb_slot, na_out,
                                       exclude_discard_potion=self._exclude_discard_potion)
@@ -873,18 +878,31 @@ class TorchPolicy:
                          greedy_rows, pot_eps, pot_mask)
 
     def _eager(self, batch: Mapping[str, torch.Tensor], crit: np.ndarray | None,
-               priv_ally: np.ndarray | None = None) -> np.ndarray:
+               priv_ally: np.ndarray | None = None,
+               *, flags: BatchFastFlags = FULL_FAST_FLAGS) -> np.ndarray:
         """The eager forward of a collated batch (no graphs): (n, A + 1) logits | value, or with the critic
         (n, A + 4) logits | value | vc, or with CTDE (n, A + 2) logits | value | ctde_value
         (plus optional trailing pwin_logit column when ``include_pwin=True``)."""
-        with torch.inference_mode(), torch.autocast(self.device.type, dtype=self.dtype, enabled=self.cuda):
+        fwd = getattr(self, "_fwd", self.net)
+        supports_flags = isinstance(fwd, (SpireNet, CompiledSpireNet))
+        with torch.no_grad(), torch.autocast(self.device.type, dtype=self.dtype, enabled=self.cuda):
             b = batch_to(batch, self.device)
             if crit is not None:
-                o = self.net.forward_critic(b, torch.from_numpy(crit).to(self.device))
+                c_t = torch.from_numpy(crit).to(self.device)
+                if isinstance(fwd, CompiledSpireNet):
+                    o = fwd(b, c_t, flags=flags)
+                elif supports_flags:
+                    o = fwd.forward_critic(b, c_t, flags=flags)
+                else:
+                    o = fwd.forward_critic(b, c_t)
             elif priv_ally is not None:
-                o = self.net.forward_ctde(b, torch.from_numpy(priv_ally).to(self.device))
+                p_t = torch.from_numpy(priv_ally).to(self.device)
+                if supports_flags:
+                    o = fwd.forward_ctde(b, p_t, flags=flags)
+                else:
+                    o = fwd.forward_ctde(b, p_t)
             else:
-                o = self.net(b)
+                o = fwd(b, flags=flags) if supports_flags else fwd(b)
             cols = [o["logits"].float(), o["value"].float()[:, None]]
             if crit is not None:
                 cols.append(o["vc"].float())
@@ -925,7 +943,10 @@ class TorchPolicy:
         if self.runner is None:
             batch = self.tok.collate_encoded(enc, lo, hi)
             t1 = time.perf_counter_ns()
-            lv = self._eager(batch, self._crit_rows(crit, n, n), self._priv_rows(priv_ally, n, n))
+            flags = batch_fast_flags_from_encoded(
+                enc, lo, hi, self.tok.layout, kinds_row=kinds_row, in_combat_row=in_combat_row
+            )
+            lv = self._eager(batch, self._crit_rows(crit, n, n), self._priv_rows(priv_ally, n, n), flags=flags)
             na_out = lv.shape[1] - self._n_out
             choices = (sample_choice_keys([enc.sample(i) for i in range(lo, hi)], self._verb_slot, na_out,
                                           exclude_discard_potion=self._exclude_discard_potion)

@@ -32,6 +32,7 @@ from __future__ import annotations
 import inspect
 import math
 import threading
+import warnings
 from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Mapping, NamedTuple, Sequence, cast
@@ -2655,6 +2656,37 @@ class _CoreForward(nn.Module):
         return out
 
 
+def _compile_no_grad_helper(
+    fn: Callable[..., Any], *, backend: str = "inductor", name: str = ""
+) -> Callable[..., Any]:
+    """Compile a pure ``no_grad`` extractor helper with a permanent eager fallback for
+    PyTorch 2.14 symbolic-shapes guard crashes (``sources must not be empty``)."""
+    compiled = torch.compile(fn, dynamic=True, backend=backend)
+    state = {"eager": False}
+
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        if state["eager"]:
+            return fn(*args, **kwargs)
+        try:
+            return compiled(*args, **kwargs)
+        except AssertionError as exc:
+            if "sources must not be empty" in str(exc):
+                state["eager"] = True
+                label = name or getattr(fn, "__name__", "<helper>")
+                warnings.warn(
+                    f"CompiledSpireNet: disabling torch.compile for extractor {label} due to "
+                    f"PyTorch symbolic-shapes guard error ({exc}); falling back to eager.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return fn(*args, **kwargs)
+            raise
+
+    _wrapped._compiled_fn = compiled  # type: ignore[attr-defined]
+    _wrapped._eager_fn = fn  # type: ignore[attr-defined]
+    return _wrapped
+
+
 class CompiledSpireNet(nn.Module):
     """Modular ``torch.compile(..., dynamic=True)`` wrapper for :class:`SpireNet`.
 
@@ -2694,7 +2726,7 @@ class CompiledSpireNet(nn.Module):
         need_tactical = has_t or has_mo1
 
         def _tc(fn: Callable[..., Any]) -> Any:
-            return torch.compile(fn, dynamic=True, backend=backend)
+            return _compile_no_grad_helper(fn, backend=backend, name=getattr(fn, "__name__", ""))
 
         self._c_shared: Any = None
         if net._mech_slots is not None:
