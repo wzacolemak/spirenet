@@ -323,7 +323,7 @@
   "actors": 1,
   "device": "cuda:0",
   "devices": [],
-  "use_graphs": true,
+  "use_graphs": false,
   "temperature": 1.0,
   "max_batch": 64,
   "max_wait_ms": 8.0,
