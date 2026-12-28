@@ -1152,6 +1152,8 @@ class _Env:
     seat_chars: tuple[str, ...] = ()
     partner_cycles: dict[int, CycleBan] = field(default_factory=dict)
     partner_snap: PartnerPrivSnapshot | None = None  # latest pre-action teammate snapshot (CTDE training only)
+    reset_cmd: ResetCmd | None = None
+    partner_decisions: int = 0
 
     def observe_seats(self, frame: Frame) -> None:
         """Keep exact public seat rows and count observable deaths, including repeated deaths after revive.
@@ -1731,14 +1733,20 @@ class Actor:
                         ready_since = now
                     if len(self.inflight) < cfg.max_inflight and (
                             len(self.ready) >= cfg.max_batch or now - ready_since >= max_wait or not self._busy):
+                        t_op = time.monotonic()
                         self._launch()
+                        dt_op = time.monotonic() - t_op
+                        if dt_op > 1.0:
+                            self._extend_busy_deadlines(dt_op)
+                            stop()
                         got = worked = True
                 if self._partner_ready and not self._throttled:
                     now = time.perf_counter_ns()
                     if not had_partner:
                         partner_ready_since = now
                     if len(self._partner_ready) >= cfg.max_batch or now - partner_ready_since >= max_wait or not self._busy:
-                        self._flush_partner()
+                        if self._flush_partner() > 1.0:
+                            stop()
                         got = worked = True
                 # Finish the oldest batch group by group (in launch order) as each group is done, or
                 # block when there is nothing else to do: the hosts of a finished group get their
@@ -1759,7 +1767,12 @@ class Actor:
                         self.clock.add(_GPU, gpu_q)
                         if not done:
                             break
+                    t_op = time.monotonic()
                     self._finish_group(b)
+                    dt_op = time.monotonic() - t_op
+                    if dt_op > 1.0:
+                        self._extend_busy_deadlines(dt_op)
+                        stop()
                     if b.finished == len(b.groups):
                         self.inflight.popleft()
                     got = worked = True
@@ -1978,6 +1991,7 @@ class Actor:
             env.t_sent = time.perf_counter_ns()
             env.deadline = _deadline(env.host)
             self._busy.add(env.idx)
+            env.partner_decisions += 1
             self.partner_decisions += 1
             return True
         self._partner_ready.append((env, acting, f))
@@ -1987,20 +2001,31 @@ class Actor:
             self._busy.add(env.idx)
         return True
 
-    def _flush_partner(self) -> None:
+    def _extend_busy_deadlines(self, dt_s: float) -> None:
+        """Shift active host deadlines forward after a local Python/compile stall (>1s)."""
+        if dt_s <= 1.0 or not self._busy:
+            return
+        for idx in self._busy:
+            env = self._all[idx]
+            if env.deadline < _INF:
+                env.deadline += dt_s
+
+    def _flush_partner(self) -> float:
         """Run batched frozen-partner inference grouped by character and send resulting steps."""
         if not self._partner_ready or self.partner_pool is None or self.partner_cfg is None:
-            return
+            return 0.0
         items, self._partner_ready = self._partner_ready, []
         live = [(env, acting, f) for env, acting, f in items if not env.dead and env.frame is f]
         if not live:
-            return
+            return 0.0
         t0 = time.perf_counter_ns()
+        stalled = 0.0
         by_char: dict[str, list[tuple[_Env, int, Frame]]] = {}
         for item in live:
             env, acting, _ = item
             by_char.setdefault(env.seat_chars[acting].upper(), []).append(item)
         for char_name, group in by_char.items():
+            t_char = time.monotonic()
             results = self.partner_pool.act_batch_with_meta(
                 char_name,
                 [f for _, _, f in group],
@@ -2009,6 +2034,10 @@ class Actor:
                 temperature=self.partner_cfg.temperature,
                 need_meta=self.ctde,
             )
+            dt_char = time.monotonic() - t_char
+            if dt_char > 1.0:
+                self._extend_busy_deadlines(dt_char)
+                stalled += dt_char
             for (env, _acting, f), (action, meta) in zip(group, results):
                 if self.ctde:
                     env.partner_snap = extract_partner_priv_snapshot(
@@ -2029,8 +2058,10 @@ class Actor:
                 env.t_sent = time.perf_counter_ns()
                 env.deadline = _deadline(env.host)
                 self._busy.add(env.idx)
+                env.partner_decisions += 1
                 self.partner_decisions += 1
         self.clock.add(_INFER, time.perf_counter_ns() - t0)
+        return stalled
 
     def _pile_cap(self, env: _Env, f: Frame) -> bool:
         """End the episode at decision frame ``f`` if a seat's combat piles exceed ``cfg.pile_cap``; True if it did.
@@ -2720,6 +2751,8 @@ class Actor:
             env.main_seat = -1
             env.seat_chars = ()
             env.partner_snap = None
+            env.reset_cmd = None
+            env.partner_decisions = 0
             for cb in env.partner_cycles.values():
                 cb.clear()
             env.version_first = -1
@@ -2807,6 +2840,7 @@ class Actor:
             if self.gym is not None and self.gym.explorer is not None and env.scout:
                 self.gym.explorer.begin(env.env_id, actual_chars)
             self.counters.episodes_started += 1
+            env.reset_cmd = reset_cmd
             try:
                 env.host.send_reset(reset_cmd)
             except HostUnrecoverable as e:
@@ -3019,11 +3053,12 @@ class Actor:
         if job is None:  # the episode already ended (ERROR resend pending): nothing was lost here
             return
         ep = env.host.last_episode
-        cmd = job.reset_cmd(self.cfg.reset_flags, self.cfg.max_episode_decisions)
+        cmd = env.reset_cmd if env.reset_cmd is not None else job.reset_cmd(self.cfg.reset_flags, self.cfg.max_episode_decisions)
         assert ep is not None and ep.seed == cmd.seed and ep.characters == cmd.characters, \
             "the host's lost episode is not this env's job"
         sent = len(ep.actions) + (ep.unanswered >= 0)
-        assert sent in (env.decisions, env.decisions - 1), (sent, env.decisions)  # -1: a STEP whose send failed
+        total_decisions = env.decisions + env.partner_decisions
+        assert sent in (total_decisions, total_decisions - 1), (sent, total_decisions, env.decisions, env.partner_decisions)  # -1: a STEP whose send failed
         self.counters.lost_recorded += 1
         if self.on_error is not None:
             self.on_error({

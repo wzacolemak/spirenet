@@ -649,3 +649,74 @@ def test_partner_pool_cuda_graphs_and_vram_guard():
     assert len(res_guard) == len(frames)
     assert pool_guard._runners["IRONCLAD"].captures == 0
     assert len(pool_guard._runners["IRONCLAD"].graphs) == 0
+
+
+def test_actor_record_lost_uses_actual_reset_cmd_and_partner_decisions():
+    from types import SimpleNamespace
+    from spire.actor import Actor, ActorConfig, ActorCounters, EpisodeJob, _Env, seed_to_wire
+    from spire.partner_pool import ASK_EVERY_SEAT_BIT
+    from spire.proto import ResetCmd
+    from spire.schema import ViewMode
+
+    events: list[dict] = []
+    actor = object.__new__(Actor)
+    actor.cfg = ActorConfig(reset_flags=268434203, max_episode_decisions=30000)
+    actor.counters = ActorCounters()
+    actor.on_error = events.append
+    actor.policy = SimpleNamespace(version=238)
+
+    seed = "ABCDEFGHJKLM"
+    wire_seed = seed_to_wire(seed)
+    canonical_chars = (3, 1)  # e.g. DEFECT+IRONCLAD
+    swapped_chars = (1, 3)    # randomized seat order actually sent on RESET
+    actual_flags = actor.cfg.reset_flags | ASK_EVERY_SEAT_BIT
+    actual_cmd = ResetCmd(swapped_chars, 10, wire_seed, ViewMode.SEAT, 0, actual_flags, 60000)
+
+    ep = SimpleNamespace(
+        episode_id=42,
+        seed=wire_seed,
+        characters=swapped_chars,
+        actions=[0, 1, 2, 0],  # 4 answered steps (2 main + 2 partner)
+        unanswered=1,           # + 1 unanswered partner step = 5 sent
+    )
+    host = SimpleNamespace(last_episode=ep)
+    env = _Env(0, 7, host, None, None)
+    env.job = EpisodeJob(characters=canonical_chars, lineup="DEFECT+IRONCLAD", ascension=10, seed=seed)
+    env.reset_cmd = actual_cmd
+    env.decisions = 2
+    env.partner_decisions = 3
+
+    actor._record_lost(env, RuntimeError("timeout"))
+    assert actor.counters.lost_recorded == 1
+    assert len(events) == 1
+    rec = events[0]
+    assert rec["kind"] == "lost"
+    assert rec["characters"] == list(swapped_chars)
+    assert rec["reset_flags"] == actual_flags
+    assert rec["decisions"] == 2
+    assert rec["actions"] == [0, 1, 2, 0]
+    assert rec["unanswered"] == 1
+
+
+def test_actor_extend_busy_deadlines():
+    from spire.actor import Actor, _Env, _INF
+
+    actor = object.__new__(Actor)
+    e_busy_fin = _Env(0, 0, None, None, None)
+    e_busy_fin.deadline = 100.0
+    e_busy_inf = _Env(1, 1, None, None, None)
+    e_busy_inf.deadline = _INF
+    e_idle = _Env(2, 2, None, None, None)
+    e_idle.deadline = 50.0
+    actor._all = [e_busy_fin, e_busy_inf, e_idle]
+    actor._busy = {0, 1}
+
+    actor._extend_busy_deadlines(1.0)
+    assert e_busy_fin.deadline == 100.0
+    assert e_busy_inf.deadline == _INF
+    assert e_idle.deadline == 50.0
+
+    actor._extend_busy_deadlines(12.5)
+    assert e_busy_fin.deadline == 112.5
+    assert e_busy_inf.deadline == _INF
+    assert e_idle.deadline == 50.0

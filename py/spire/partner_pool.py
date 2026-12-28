@@ -340,7 +340,7 @@ class PartnerPool:
 
                 if out is None:
                     batch = batch_to(tok.collate(sub_samples), self.device, non_blocking=False)
-                    with torch.inference_mode():
+                    with torch.no_grad():
                         if self.device.type == "cuda" and self.use_bf16:
                             with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
                                 out = net(batch, flags=flags)
