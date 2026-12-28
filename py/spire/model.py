@@ -2320,8 +2320,6 @@ class GraphRunner:
         if not evicted:
             return
         torch.cuda.current_stream(self.device).synchronize()
-        for g in evicted:
-            g.graph.reset()
 
     def clear(self) -> None:
         evicted = list(self.graphs.values())

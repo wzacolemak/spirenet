@@ -613,8 +613,8 @@ def test_partner_pool_cuda_graphs_and_vram_guard():
         max_graphs_per_char=4,
         graph_min_free_mb=256,
     )
-    assert pool_graph._runners["IRONCLAD"].pool is pool_graph._runners["DEFECT"].pool
-    assert pool_graph._runners["IRONCLAD"].pool is pool_graph._graph_pool
+    assert pool_graph._runners["IRONCLAD"].pool is not pool_graph._runners["DEFECT"].pool
+    assert pool_graph._graph_pool is None
 
     res_eager = pool_eager.act_batch_with_meta("DEFECT", frames, temperature=0.0, need_meta=True)
     res_graph = pool_graph.act_batch_with_meta("DEFECT", frames, temperature=0.0, need_meta=True)
@@ -720,3 +720,30 @@ def test_actor_extend_busy_deadlines():
     assert e_busy_fin.deadline == 112.5
     assert e_busy_inf.deadline == _INF
     assert e_idle.deadline == 50.0
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and HOST_DLL.is_file() and SILENT_SYNCED.is_file()),
+    reason="CUDA / host / checkpoint missing",
+)
+def test_torch_policy_launch_encoded_captures_graph():
+    from spire.actor import TorchPolicy
+
+    vocab = Vocab.load(VOCAB_PATH)
+    frames = [
+        f for f in _collect_2p_frames(vocab, ("SILENT", "IRONCLAD"), max_steps=60)
+        if f.msg_type == 1 and int(f.gvals[G.ACTING_SEAT]) == 0 and int(f.n_actions) > 1
+    ][:4]
+    assert len(frames) >= 2
+    net, tok, _, _ = load_policy_net(
+        SILENT_SYNCED, device="cuda:0", weights="ema", vocab_path=VOCAB_PATH, catalog_path=CATALOG_PATH
+    )
+    net.eval()
+    pol = TorchPolicy(net, tok, use_graphs=True, ctde=True)
+    enc = tok.encode_batch(frames, sort=True)
+    n_act = np.array([int(f.n_actions) for f in frames], dtype=np.int64)
+    priv = np.zeros((len(frames), 32), dtype=np.float32)
+    h = pol.launch_encoded(enc, 0, len(frames), n_act, priv_ally=priv)
+    out = pol.finish(h)
+    assert pol.runner is not None and pol.runner.captures >= 1
+    assert out.actions.shape == (len(frames),)

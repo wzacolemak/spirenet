@@ -32,7 +32,7 @@ EXTRA_TOKEN_BUCKETS: tuple[int, ...] = (512, 640, 768)
 ASK_EVERY_SEAT_BIT = 1 << 6  # erratum H5 bit 6: each seat casts its own map/shared-event vote
 _PARTNER_GRAPH_MAX_BATCH = 16
 _PARTNER_EAGER_MAX_BATCH = 16
-_PARTNER_MAX_GRAPHS_PER_CHAR = 16
+_PARTNER_MAX_GRAPHS_PER_CHAR = 8
 _PARTNER_GRAPH_MIN_FREE_MB = 5120
 _PARTNER_COARSE_TOKENS: tuple[int, ...] = (64, 192, 384, 512, 768)
 
@@ -163,7 +163,7 @@ class PartnerPool:
         from .evalpanel import load_policy_net
 
         self._models: dict[str, tuple[torch.nn.Module, Tokenizer, int]] = {}
-        self._graph_pool = torch.cuda.graph_pool_handle() if self.use_graphs else None
+        self._graph_pool = None
         self._runners: dict[str, GraphRunner] = {}
         self._caps: dict[str, dict[tuple[int, int], BatchShape]] = {c: {} for c in selected} if self.use_graphs else {}
         graph_dtype = torch.bfloat16 if self.use_bf16 else torch.float32
@@ -190,7 +190,7 @@ class PartnerPool:
                     tok,
                     max_graphs=self.max_graphs_per_char,
                     dtype=graph_dtype,
-                    pool=self._graph_pool,
+                    pool=None,
                     min_free_mb=self.graph_min_free_mb,
                 )
 

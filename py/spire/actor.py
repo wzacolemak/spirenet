@@ -129,7 +129,17 @@ from .ctde_critic_v1 import (
 )
 from .learner import FileWeightSource, WeightSource
 from .metrics import LONG_EPISODE_DECISIONS, ActionStats, EpisodeRecord, StageClock, canonical_lineup, percentiles
-from .model import GraphRunner, PinnedState, SpireNet, compile_spire_net, import_weights, packed_layout, packed_views
+from .model import (
+    GraphRunner,
+    PinnedState,
+    SpireNet,
+    batch_fast_flags_from_encoded,
+    batch_fast_flags_from_samples,
+    compile_spire_net,
+    import_weights,
+    packed_layout,
+    packed_views,
+)
 from .partner_pool import ASK_EVERY_SEAT_BIT, PartnerConfig, PartnerPool, make_partner_cycle_ban
 from .pipes import PipeMux, PosixPipeMux
 from .proto import Frame, ProtocolError, ResetCmd, parse_frame
@@ -832,7 +842,8 @@ class TorchPolicy:
             for k, v in batch.items():
                 stage[k].copy_(v)
             t1 = time.perf_counter_ns()
-            out = self.runner.run({k: stage[k] for k in batch}, shape, n, clone=False)
+            flags = batch_fast_flags_from_samples(samples, self.tok.layout)
+            out = self.runner.run({k: stage[k] for k in batch}, shape, n, clone=False, flags=flags)
             host = stage["_out"][:n]
             lv_t = [out["logits"], out["value"][:, None]]
             if self.critic:
@@ -935,7 +946,10 @@ class TorchPolicy:
         if priv_b is not None:
             stage["_np"]["priv_ally"][:] = priv_b
         t1 = time.perf_counter_ns()
-        dev = self.runner.run_packed(stage["_buf"], shape, n)  # (n, A + n_out): logits | value (| vc | ctde), on the device
+        flags = batch_fast_flags_from_encoded(
+            enc, lo, hi, self.tok.layout, kinds_row=kinds_row, in_combat_row=in_combat_row
+        )
+        dev = self.runner.run_packed(stage["_buf"], shape, n, flags=flags)  # (n, A + n_out): logits | value (| vc | ctde), on the device
         host = stage["_out"][:n]
         host.copy_(dev, non_blocking=True)
         ev = torch.cuda.Event()

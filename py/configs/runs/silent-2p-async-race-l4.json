@@ -365,7 +365,7 @@
    "turn_cap_prob": 0.0
   },
   "fake_latency_ms": 0.0,
-  "envs_per_actor": 48,
+  "envs_per_actor": 32,
   "start_timeout": 240.0,
   "reset_timeout": 120.0,
   "step_timeout": 120.0,
