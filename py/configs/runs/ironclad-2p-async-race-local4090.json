@@ -83,7 +83,7 @@
   "ctde_critic_v1": true
  },
  "ppo": {
-  "epochs": 1,
+  "epochs": 2,
   "minibatch": 4096,
   "micro_batch": 256,
   "micro_tokens": 16384,
@@ -167,7 +167,7 @@
   "aux_floors": 0.1,
   "aux_hp": 0.1,
   "floors_scale": 50.0,
-  "lr": 1.5e-05,
+  "lr": 2.5e-05,
   "ally_coop_v1_lr_mult": 8.0,
   "specialist_v2_lr_mult": 5.0,
   "ctde_critic": {
@@ -192,7 +192,7 @@
   "grad_clip": 1.0,
   "target_kl": 0.02,
   "kl_lr_target": 0.003,
-  "ema_decay": 0.995,
+  "ema_decay": 0.985,
   "bf16": true,
   "fp16": false,
   "recompute_values": false,
@@ -314,13 +314,13 @@
   "lineup_ascensions": []
  },
  "actor": {
-  "actors": 2,
+  "actors": 6,
   "device": "cuda:0",
   "devices": [],
   "use_graphs": true,
   "temperature": 1.0,
   "max_batch": 64,
-  "max_wait_ms": 0.5,
+  "max_wait_ms": 2.0,
   "min_group": 16,
   "max_inflight": 2,
   "report_interval": 5.0,
@@ -359,7 +359,7 @@
    "turn_cap_prob": 0.0
   },
   "fake_latency_ms": 0.0,
-  "envs_per_actor": 6,
+  "envs_per_actor": 12,
   "start_timeout": 180.0,
   "reset_timeout": 60.0,
   "step_timeout": 60.0,
@@ -373,7 +373,7 @@
   "device": "cuda:0",
   "allow_ppo_config_change": true,
   "iteration_samples": 16384,
-  "ring_capacity_samples": 32768,
+  "ring_capacity_samples": 65536,
   "max_staleness": 16,
   "checkpoint_interval_s": 300.0,
   "milestone_every_updates": 0,
@@ -413,7 +413,7 @@
   "use_bf16": true,
   "seed": 20261226
  },
- "shm_mb": 64,
+ "shm_mb": 128,
  "metrics_interval_s": 15.0,
  "gpu_interval_s": 15.0,
  "outcome_window": 2000,
