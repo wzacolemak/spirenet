@@ -389,7 +389,7 @@
   "gpu_priority": "",
   "blocking_sync": true,
   "fast": true,
-  "cuda_graphs": true,
+  "cuda_graphs": false,
   "compile": true,
   "bag_atomic": true,
   "backpressure": "throttle",
