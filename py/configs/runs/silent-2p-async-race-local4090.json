@@ -212,6 +212,9 @@
   "plans": {
    "file": "configs/silent_shiv_v01150.json",
    "p_free": 0.7,
+   "p_free_end": 1.0,
+   "p_free_start_update": 225,
+   "p_free_fade_updates": 200,
    "p_pivot": 0.0,
    "pivot_floor_min": 4,
    "pivot_floor_max": 28,
@@ -226,7 +229,7 @@
    "teach_hold_until_follow": 0.0,
    "teach_follow_window": 2000,
    "teach_follow_min_judged": 500,
-   "plan_lr_mult": 5.0
+   "plan_lr_mult": 1.0
   },
   "kickstart": {
    "teacher": "",

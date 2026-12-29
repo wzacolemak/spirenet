@@ -112,8 +112,20 @@ def test_configs_enable_part_a_and_ctde():
     assert ic.learner.best_min_games == 200
     for path in (SILENT_L4_CFG, SILENT_LOCAL_CFG):
         sc = load_config(path)
+        assert sc.model.synergy_draft_v1 is True
+        assert sc.model.ally_coop_v1 is True
+        assert sc.model.silent_shiv_v1 is True
         assert sc.ppo.specialist_v2_lr_mult == 5.0
         assert sc.ppo.ctde_critic is not None and sc.ppo.ctde_critic.lr_mult == 10.0
+        assert sc.ppo.plans.file == "configs/silent_shiv_v01150.json"
+        assert sc.ppo.plans.on is True
+        assert sc.ppo.plans.p_free == pytest.approx(0.7)
+        assert sc.ppo.plans.p_free_end == pytest.approx(1.0)
+        assert sc.ppo.plans.p_free_start_update == 225
+        assert sc.ppo.plans.p_free_fade_updates == 200
+        assert sc.ppo.plans.plan_lr_mult == pytest.approx(1.0)
+        assert sc.ppo.plans.teach_shop is False
+        assert sc.hard_case.free_plan_only is True
     l4 = load_config(SILENT_L4_CFG)
     assert l4.ppo.micro_tokens == 12288
     assert l4.learner.micro_tokens == 12288
@@ -858,3 +870,133 @@ def test_torch_policy_eager_uses_no_grad_and_forwards_flags():
     assert seen["inference_mode"] is False
     assert seen["grad_enabled"] is False
     assert seen["flags"] == fl
+
+
+@pytest.mark.skipif(not SILENT_SYNCED.is_file(), reason="silent synced checkpoint missing")
+def test_silent_2p_disable_plans_optimizer_repartition():
+    from spire.plan_migration import PLAN_PARAM_KEYS
+
+    cfg = load_config(SILENT_L4_CFG)
+    vocab, catalog = load_vocab(cfg)
+    tok = Tokenizer(vocab, cfg.tokenizer, native=False)
+    ppo = dataclasses.replace(cfg.ppo, bf16=False)
+    net = SpireNet(tok.layout, cfg.model.config(), catalog)
+    learner = Learner(net, tok, ppo, device=torch.device("cpu"), fast=False, plan_k=cfg.model.plan_slots)
+
+    ck = torch.load(SILENT_SYNCED, map_location="cpu", weights_only=True)
+    saved_opt = ck["optimizer"]
+    saved_pg = saved_opt["param_groups"]
+    assert len(saved_pg) == 14
+    assert any(g.get("plan") for g in saved_pg)
+
+    # Map saved parameter ids to parameter names using the exact original 14-group layout
+    no_decay: set[int] = set()
+    for mod in net.modules():
+        if isinstance(mod, (torch.nn.Embedding, torch.nn.LayerNorm, torch.nn.BatchNorm1d, torch.nn.GroupNorm)):
+            no_decay.update(id(p) for p in mod.parameters(recurse=False))
+        elif getattr(mod, "char_experts", 0) > 0:
+            no_decay.add(id(mod.exp_b1))
+            no_decay.add(id(mod.exp_b2))
+    from spire.learner import SPECIALIST_V2_PREFIXES
+
+    plan_set = set(PLAN_PARAM_KEYS)
+    req = [(n, p) for n, p in net.named_parameters() if p.requires_grad]
+    dec, oth, pln, pd, po, fd, fo, md, mo, dd, do, ad, ao, sd, so, cd, co = (
+        [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], []
+    )
+    for n, p in req:
+        nd = p.ndim < 2 or id(p) in no_decay
+        if n.startswith("public_inputs_v2."):
+            (po if nd else pd).append(n)
+        elif n.startswith("fool_mech."):
+            (fo if nd else fd).append(n)
+        elif n.startswith("crystal_mech."):
+            (mo if nd else md).append(n)
+        elif n.startswith("class_deck_mech."):
+            (do if nd else dd).append(n)
+        elif n.startswith("ally_coop_v1."):
+            (ao if nd else ad).append(n)
+        elif n.startswith(SPECIALIST_V2_PREFIXES):
+            (so if nd else sd).append(n)
+        elif n.startswith("ctde_critic_v1."):
+            (co if nd else cd).append(n)
+        elif n in plan_set:
+            pln.append(n)
+        else:
+            (oth if nd else dec).append(n)
+    orig_groups = [g for g in (dec, oth, pln, pd, po, fd, fo, md, mo, dd, do, ad, ao, sd, so, cd, co) if g]
+    assert [len(g) for g in orig_groups] == [len(g["params"]) for g in saved_pg]
+    orig_name_to_id = dict(zip((n for g in orig_groups for n in g), (i for g in saved_pg for i in g["params"])))
+
+    learner.load(SILENT_SYNCED, allow_config_change=True)
+    assert len(learner.opt.param_groups) == 13
+    assert not any(g.get("plan") for g in learner.opt.param_groups)
+    for g in learner.opt.param_groups:
+        if g.get("ally_coop_v1"):
+            assert g["lr_mult"] == pytest.approx(8.0)
+        elif g.get("specialist_v2"):
+            assert g["lr_mult"] == pytest.approx(5.0)
+        elif g.get("ctde_critic"):
+            assert g["lr_mult"] == pytest.approx(10.0)
+
+    # Plan params must now reside in trunk no-decay (index 1), and every param's AdamW moments must match bit-for-bit
+    name_by_id = {id(p): n for n, p in req}
+    trunk_other_names = {name_by_id[id(p)] for p in learner.opt.param_groups[1]["params"]}
+    for pn in PLAN_PARAM_KEYS:
+        if pn in orig_name_to_id:
+            assert pn in trunk_other_names
+    for n, p in req:
+        old_id = orig_name_to_id[n]
+        old_st = saved_opt["state"].get(old_id)
+        new_st = learner.opt.state.get(p)
+        if old_st is None:
+            assert not new_st
+            continue
+        for k in ("exp_avg", "exp_avg_sq"):
+            if k in old_st:
+                assert torch.equal(new_st[k], old_st[k]), f"AdamW state drift on {n}.{k}"
+
+
+def test_plan_p_free_annealing_and_learner_compat(tmp_path: Path):
+    from spire.plans import PlanConfig, plan_p_free_at
+
+    base = PlanConfig(file="configs/silent_shiv_v01150.json", p_free=0.7)
+    assert plan_p_free_at(base, 0) == pytest.approx(0.7)
+    assert plan_p_free_at(base, 500) == pytest.approx(0.7)
+
+    fade = PlanConfig(
+        file="configs/silent_shiv_v01150.json",
+        p_free=0.7,
+        p_free_end=1.0,
+        p_free_start_update=225,
+        p_free_fade_updates=200,
+    )
+    assert plan_p_free_at(fade, 0) == pytest.approx(0.7)
+    assert plan_p_free_at(fade, 225) == pytest.approx(0.7)
+    assert plan_p_free_at(fade, 275) == pytest.approx(0.775)
+    assert plan_p_free_at(fade, 325) == pytest.approx(0.85)
+    assert plan_p_free_at(fade, 425) == pytest.approx(1.0)
+    assert plan_p_free_at(fade, 500) == pytest.approx(1.0)
+
+    off = PlanConfig(file="", p_free=0.7, p_free_end=1.0, p_free_start_update=225, p_free_fade_updates=200)
+    assert plan_p_free_at(off, 425) == pytest.approx(0.7)
+
+    cfg = load_config(SILENT_L4_CFG)
+    vocab, catalog = load_vocab(cfg)
+    tok = Tokenizer(vocab, cfg.tokenizer, native=False)
+    ppo_base = dataclasses.replace(cfg.ppo, bf16=False, plans=base)
+    d_base = ppo_base.to_dict()
+    assert "p_free_end" not in d_base["plans"]
+    assert "p_free_fade_updates" not in d_base["plans"]
+    assert "p_free_start_update" not in d_base["plans"]
+
+    net1 = SpireNet(tok.layout, cfg.model.config(), catalog)
+    l1 = Learner(net1, tok, ppo_base, device=torch.device("cpu"), fast=False, plan_k=cfg.model.plan_slots)
+    ckpt = tmp_path / "plans_fade_compat.pt"
+    l1.save(ckpt)
+
+    ppo_fade = dataclasses.replace(cfg.ppo, bf16=False, plans=fade)
+    net2 = SpireNet(tok.layout, cfg.model.config(), catalog)
+    l2 = Learner(net2, tok, ppo_fade, device=torch.device("cpu"), fast=False, plan_k=cfg.model.plan_slots)
+    l2.load(ckpt, allow_config_change=False)
+    assert l2.updates == 0

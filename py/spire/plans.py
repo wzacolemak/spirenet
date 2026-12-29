@@ -107,6 +107,9 @@ class PlanConfig:
     teach_follow_window: int = 2000
     teach_follow_min_judged: int = 500
     plan_lr_mult: float = 1.0
+    p_free_end: float | None = None
+    p_free_fade_updates: int = 0
+    p_free_start_update: int = 0
 
     def __post_init__(self) -> None:
         assert isinstance(self.file, str), f"plans.file must be str, got {self.file!r}"
@@ -137,6 +140,14 @@ class PlanConfig:
                 and self.teach_follow_min_judged >= 0), f"plans.teach_follow_min_judged {self.teach_follow_min_judged}"
         assert math.isfinite(self.plan_lr_mult) and self.plan_lr_mult > 0.0, \
             f"plans.plan_lr_mult {self.plan_lr_mult} must be finite > 0"
+        assert (isinstance(self.p_free_fade_updates, int) and not isinstance(self.p_free_fade_updates, bool)
+                and self.p_free_fade_updates >= 0), f"plans.p_free_fade_updates {self.p_free_fade_updates}"
+        assert (isinstance(self.p_free_start_update, int) and not isinstance(self.p_free_start_update, bool)
+                and self.p_free_start_update >= 0), f"plans.p_free_start_update {self.p_free_start_update}"
+        if self.p_free_end is not None:
+            assert math.isfinite(self.p_free_end) and 0.0 <= self.p_free_end <= 1.0, \
+                f"plans.p_free_end {self.p_free_end}"
+            assert self.p_free_fade_updates > 0, "plans.p_free_end requires p_free_fade_updates > 0"
 
     @property
     def on(self) -> bool:
@@ -169,6 +180,14 @@ def plan_teach_scale(cfg: PlanConfig, update: int) -> float:
     if elapsed >= cfg.teach_fade_updates:
         return 0.0
     return float(cfg.teach_bonus) * max(0.0, 1.0 - elapsed / cfg.teach_fade_updates)
+
+
+def plan_p_free_at(cfg: PlanConfig, update: int) -> float:
+    """Linear annealing schedule for ``plans.p_free`` across learner updates."""
+    if not cfg.on or cfg.p_free_end is None or cfg.p_free_fade_updates <= 0 or update <= cfg.p_free_start_update:
+        return float(cfg.p_free)
+    frac = min(1.0, max(0.0, (update - cfg.p_free_start_update) / cfg.p_free_fade_updates))
+    return float(cfg.p_free + (cfg.p_free_end - cfg.p_free) * frac)
 
 
 @dataclass(frozen=True)

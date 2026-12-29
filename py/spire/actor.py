@@ -56,7 +56,7 @@ import numpy as np
 import torch
 
 from .advice import NO_JUDGE, Advisor
-from .plans import PlanAdvisor, PlanConfig, PlanLibrary, PlannedEpisodeRecord, PlanStats, pack_plan_cond
+from .plans import PlanAdvisor, PlanConfig, PlanLibrary, PlannedEpisodeRecord, PlanStats, pack_plan_cond, plan_p_free_at
 from .random_ban import MAX_RANDOM_BAN_CARDS, RandomBanConfig, RandomBanSampler, RandomBanStats, pack_ban_cards
 from .distributions import (
     DEFAULT_POTION_EXPLORATION_ROOMS,
@@ -2817,7 +2817,8 @@ class Actor:
                     and self._plan_rng is not None and not env.scout and env.kid is None
                     and self.plan_lib.applies_to(job.characters)):
                 rng = self._plan_rng
-                pid = 0 if float(rng.random()) < self.plans.p_free else self.plan_lib.sample_plan(rng)
+                cur_p_free = plan_p_free_at(self.plans, int(self.policy.version))
+                pid = 0 if float(rng.random()) < cur_p_free else self.plan_lib.sample_plan(rng)
                 env.plan_init = env.plan_id = pid
                 if self.plans.p_pivot > 0.0 and (pid > 0 or self.plans.pivot_from_free):
                     can_pivot = self.plan_lib.k >= (2 if pid > 0 else 1)

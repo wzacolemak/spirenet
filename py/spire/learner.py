@@ -60,7 +60,7 @@ from .exit_buffer import ExitBuffer
 from .hlgauss_migration import migrate_hlgauss_optimizer, migrate_hlgauss_weights
 from .model import SpireNet, hl_gauss_probs, migrate_public_history_weights, state_to_cpu
 from .plan_migration import PLAN_PARAM_KEYS, repartition_plan_optimizer
-from .plans import PlanConfig, plan_teach_scale, unpack_plan_ids
+from .plans import PlanConfig, plan_p_free_at, plan_teach_scale, unpack_plan_ids
 from .rollout import GAEConfig, RolloutBatch, Segment, SegmentEnd, apply_rloo, build_batch, stitch_joins
 from .taste import TasteConfig, taste_learner_metrics, taste_log_prob
 from .temperature import COMBAT_KINDS, check_temperature, tempered_log_probs
@@ -318,6 +318,13 @@ class PPOConfig:
             del d["exclude_discard_potion_uniform"]
         if not self.plans.on:
             del d["plans"]
+        else:
+            if self.plans.p_free_end is None:
+                del d["plans"]["p_free_end"]
+            if self.plans.p_free_fade_updates == 0:
+                del d["plans"]["p_free_fade_updates"]
+            if self.plans.p_free_start_update == 0:
+                del d["plans"]["p_free_start_update"]
         if self.potion_exploration == 0.0:
             del d["potion_exploration"]
         if self.potion_exploration_rooms == DEFAULT_POTION_EXPLORATION_ROOMS:
@@ -1478,6 +1485,8 @@ class Learner:
             metrics["ally_coop_v1_lr"] = float(lr * cfg.ally_coop_v1_lr_mult)
         if cfg.specialist_v2_lr_mult != 1.0:
             metrics["specialist_v2_lr"] = float(lr * cfg.specialist_v2_lr_mult)
+        if cfg.plans.on and cfg.plans.p_free_end is not None:
+            metrics["plan_p_free_cur"] = round(plan_p_free_at(cfg.plans, self.updates), 6)
         return metrics
 
     def _confident_val_weights(self, rb: RolloutBatch, conf: np.ndarray) -> np.ndarray:
@@ -2941,11 +2950,22 @@ class Learner:
         if migrate_plan:
             compared = replace(compared, plans=self.cfg.plans)
         elif saved_plans.on and self.cfg.plans.on and (
-            saved_plans.p_free != self.cfg.plans.p_free or saved_plans.plan_lr_mult != self.cfg.plans.plan_lr_mult
+            saved_plans.p_free != self.cfg.plans.p_free
+            or saved_plans.plan_lr_mult != self.cfg.plans.plan_lr_mult
+            or saved_plans.p_free_end != self.cfg.plans.p_free_end
+            or saved_plans.p_free_fade_updates != self.cfg.plans.p_free_fade_updates
+            or saved_plans.p_free_start_update != self.cfg.plans.p_free_start_update
         ):
             compared = replace(
                 compared,
-                plans=replace(compared.plans, p_free=self.cfg.plans.p_free, plan_lr_mult=self.cfg.plans.plan_lr_mult),
+                plans=replace(
+                    compared.plans,
+                    p_free=self.cfg.plans.p_free,
+                    plan_lr_mult=self.cfg.plans.plan_lr_mult,
+                    p_free_end=self.cfg.plans.p_free_end,
+                    p_free_fade_updates=self.cfg.plans.p_free_fade_updates,
+                    p_free_start_update=self.cfg.plans.p_free_start_update,
+                ),
             )
         if saved_cfg.public_inputs_v2_lr_mult != self.cfg.public_inputs_v2_lr_mult:
             compared = replace(compared, public_inputs_v2_lr_mult=self.cfg.public_inputs_v2_lr_mult)
