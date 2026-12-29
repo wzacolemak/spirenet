@@ -35,6 +35,8 @@ import json
 import multiprocessing as mp
 import os
 import queue
+import re
+import shutil
 import signal
 import sys
 import threading
@@ -266,6 +268,9 @@ class LearnerSection:
     max_staleness: int | None = 4
     checkpoint_interval_s: float = 900.0
     milestone_every_updates: int = 0  # also keep ckpt/u<updates>.pt every N updates (0 = off)
+    milestone_keep: int = 0  # if > 0, retain only the latest N ckpt/u<updates>.pt milestones
+    keep_best: bool = False  # if true, maintain ckpt/best.pt + ckpt/best.json by rolling normal-episode score
+    best_min_games: int = 200  # minimum normal games in rolling OutcomeTracker before promoting ckpt/best.pt
     micro_tokens: int | None = 65536
     priority: str = ""  # learner process priority class ("" = inherit)
     cpus: str = ""  # learner CPU affinity ("" = any, "p" = performance cores, ...)
@@ -957,6 +962,12 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["migrate_class_deck_mech"]
     if not cfg.ppo.plans.on:
         del d["ppo"]["plans"]
+    if cfg.learner.milestone_keep == 0:
+        del d["learner"]["milestone_keep"]
+    if not cfg.learner.keep_best:
+        del d["learner"]["keep_best"]
+    if cfg.learner.best_min_games == 200:
+        del d["learner"]["best_min_games"]
     if not cfg.learner.pipeline_prepare:  # a run without the pipelined prepare has the config.json of tree p5
         del d["learner"]["pipeline_prepare"]
     if not cfg.learner.replica_device:  # a run on one learner card has the config.json of tree p7b
@@ -1081,6 +1092,129 @@ def milestone_index(updates: int, every: int) -> int:
     are timed, so the update count is almost never an exact multiple (runs l1-first .. l1-third, which tested
     ``updates % every == 0``, kept no milestone at all)."""
     return updates // every if every else 0
+
+
+_MILESTONE_RE = re.compile(r"u(\d+)\.pt")
+
+
+def prune_milestones(ckpt_dir: Path, keep: int) -> list[Path]:
+    """Delete older ``u<updates>.pt`` milestone checkpoints, keeping only the latest ``keep``."""
+    if keep <= 0 or not ckpt_dir.is_dir():
+        return []
+    matched: list[tuple[int, Path]] = []
+    for p in ckpt_dir.iterdir():
+        m = _MILESTONE_RE.fullmatch(p.name)
+        if m is not None and p.is_file():
+            matched.append((int(m.group(1)), p))
+    matched.sort(key=lambda item: item[0])
+    removed: list[Path] = []
+    for _, old in matched[:-keep]:
+        try:
+            old.unlink()
+            removed.append(old)
+        except OSError:
+            pass
+    return removed
+
+
+def score_outcomes_for_best(
+    outcomes: Mapping[str, Mapping[str, Any]],
+    *,
+    min_games: int = 200,
+) -> dict[str, Any] | None:
+    """Compute rolling OutcomeTracker score for ``ckpt/best.pt`` promotion."""
+    keys = [k for k in outcomes if "+" in k] or list(outcomes.keys())
+    wins_total = 0
+    n_total = 0
+    asc_wins: dict[int, int] = {}
+    asc_n: dict[int, int] = {}
+    for k in keys:
+        row = outcomes[k]
+        w = int(row.get("wins") or 0)
+        n = int(row.get("n") or 0)
+        if n <= 0:
+            continue
+        wins_total += w
+        n_total += n
+        if "|A" in k:
+            try:
+                asc = int(k.rsplit("|A", 1)[1])
+            except ValueError:
+                continue
+            asc_wins[asc] = asc_wins.get(asc, 0) + w
+            asc_n[asc] = asc_n.get(asc, 0) + n
+    if n_total < min_games:
+        return None
+    wr = wins_total / n_total
+    target_weights = {0: 0.05, 5: 0.20, 10: 0.75}
+    w_num = 0.0
+    w_den = 0.0
+    for asc, wt in target_weights.items():
+        na = asc_n.get(asc, 0)
+        if na > 0:
+            w_num += wt * (asc_wins.get(asc, 0) / na)
+            w_den += wt
+    weighted_wr = (w_num / w_den) if w_den > 0.0 else None
+    if asc_n.get(10, 0) >= max(25, min_games // 2) and weighted_wr is not None:
+        tier = 2
+        score = weighted_wr
+    else:
+        tier = 1
+        score = wr
+
+    def _asc_wr(asc: int) -> float | None:
+        na = asc_n.get(asc, 0)
+        return round(asc_wins.get(asc, 0) / na, 6) if na > 0 else None
+
+    return {
+        "tier": tier,
+        "score": round(score, 6),
+        "wins": wins_total,
+        "n": n_total,
+        "wr": round(wr, 6),
+        "weighted_wr": round(weighted_wr, 6) if weighted_wr is not None else None,
+        "a0_wr": _asc_wr(0),
+        "a5_wr": _asc_wr(5),
+        "a10_wr": _asc_wr(10),
+        "a10_n": asc_n.get(10, 0),
+    }
+
+
+def maybe_update_best_checkpoint(
+    ckpt_path: Path,
+    outcomes: Mapping[str, Mapping[str, Any]],
+    *,
+    updates: int,
+    samples_seen: int,
+    min_games: int = 200,
+) -> dict[str, Any] | None:
+    """Atomically promote ``ckpt_path`` to ``best.pt`` + ``best.json`` when score strictly improves."""
+    cand = score_outcomes_for_best(outcomes, min_games=min_games)
+    if cand is None or not ckpt_path.is_file():
+        return None
+    best_pt = ckpt_path.with_name("best.pt")
+    best_json = ckpt_path.with_name("best.json")
+    if best_pt.is_file() and best_json.is_file():
+        try:
+            prev = json.loads(best_json.read_text(encoding="utf-8"))
+            prev_key = (int(prev.get("tier", 0)), float(prev.get("score", -1e9)))
+            if (int(cand["tier"]), float(cand["score"])) <= prev_key:
+                return None
+        except (OSError, ValueError, TypeError):
+            pass
+    tmp_pt = best_pt.with_name("best.pt.tmp")
+    shutil.copy2(ckpt_path, tmp_pt)
+    os.replace(tmp_pt, best_pt)
+    cand = {
+        **cand,
+        "updates": int(updates),
+        "samples_seen": int(samples_seen),
+        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    tmp_json = best_json.with_name("best.json.tmp")
+    tmp_json.write_text(json.dumps(cand, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_json, best_json)
+    return cand
 
 
 def checkpoint_extra(cfg: TrainConfig, vocab: Vocab, catalog: Catalog | None) -> dict[str, Any]:
@@ -1669,6 +1803,8 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
         if milestone_index(learner.updates, ls.milestone_every_updates) > milestone[0]:
             milestone[0] = milestone_index(learner.updates, ls.milestone_every_updates)
             learner.save(ckpt.with_name(f"u{learner.updates:06d}.pt"), extra=extra)
+            if ls.milestone_keep > 0:
+                prune_milestones(ckpt.parent, ls.milestone_keep)
         msg_q.put(("checkpoint", 0, {"path": str(ckpt), "version": learner.version, "updates": learner.updates,
                                      "samples_seen": learner.samples_seen, "reason": reason, **more}))
 
@@ -2010,6 +2146,19 @@ class Aggregator:
             self.errors.write({"t": round(time.time(), 3), "actor": slot, **payload})
         elif kind == "checkpoint":
             self.metrics.emit("checkpoint", **payload)
+            if self.cfg.learner.keep_best and payload.get("path"):
+                try:
+                    best_meta = maybe_update_best_checkpoint(
+                        Path(payload["path"]),
+                        self.outcomes.summary(),
+                        updates=int(payload.get("updates", 0)),
+                        samples_seen=int(payload.get("samples_seen", 0)),
+                        min_games=self.cfg.learner.best_min_games,
+                    )
+                    if best_meta is not None:
+                        self.metrics.emit("event", what="best_checkpoint", **best_meta)
+                except OSError as e:
+                    self.metrics.emit("event", what="best_checkpoint_error", error=str(e)[:300])
             self.write_state()
         elif kind == "learner_done":
             self.learner_done = True

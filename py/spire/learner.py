@@ -1037,7 +1037,7 @@ class Learner:
         self._beta = 0.0
         self._critic_acc = torch.zeros(3, device=self.device) if cfg.critic is not None else None
         self._ctde_start_update: int | None = None
-        self._ctde_acc = torch.zeros(3, device=self.device) if cfg.ctde_critic is not None else None
+        self._ctde_acc = torch.zeros(5, device=self.device) if cfg.ctde_critic is not None else None
         # kickstart (spire.kickstart): student updates since it began (checkpoint counter), the update that first saw
         # the release file (phase 1 with fade_updates; None = not yet), the teacher while it is evaluated, this update's
         # coefficients and the device sums (spire.kickstart.N_ACC) of the metrics; phase 0 = distillation only
@@ -1920,7 +1920,12 @@ class Learner:
                 acc.critic_gn += torch.where(torch.isfinite(gn_c), gn_c, torch.zeros_like(gn_c)).reshape(())
         if self._ctde_params:  # CTDE privileged critic: independent clip so it never distorts trunk clipping
             gn_ctde = torch.nn.utils.clip_grad_norm_(self._ctde_params, cfg.grad_clip)
-            found = torch.maximum(found, (~torch.isfinite(gn_ctde)).to(torch.float32).reshape(()))
+            ctde_nf = (~torch.isfinite(gn_ctde)).to(torch.float32).reshape(())
+            found = torch.maximum(found, ctde_nf)
+            if self._ctde_acc is not None:
+                with torch.no_grad():
+                    self._ctde_acc[3] += torch.where(ctde_nf > 0, torch.zeros_like(gn_ctde), gn_ctde).reshape(())
+                    self._ctde_acc[4] += ctde_nf
         self._minibatch_lr(mb_kl / n_pol, acc)
         self.opt.found_inf = found  # type: ignore[attr-defined]  # fused AdamW skips the step on the device
         try:
@@ -2296,14 +2301,18 @@ class Learner:
     def _ctde_end(self, st: dict[str, Any], acc: "_Accum", lr: float) -> dict[str, Any]:
         c = self.ctde_cfg
         assert c is not None and self._ctde_acc is not None
-        loss_sum, diff_sum, n_w = (float(x) for x in self._ctde_acc.tolist())
+        loss_sum, diff_sum, n_w, gn_sum, nf_sum = (float(x) for x in self._ctde_acc.tolist())
         mbs = max(1, acc.minibatches)
+        nf_ctde = int(round(nf_sum))
+        gn_denom = max(0, acc.minibatches - nf_ctde)
         self._ctde_acc.zero_()
         return {
             **st,
             "loss": loss_sum / mbs,
             "val_diff_abs": diff_sum / max(1.0, n_w),
             "ctde_lr": float(lr * c.lr_mult),
+            "grad_norm": (gn_sum / gn_denom) if gn_denom > 0 else None,
+            "nonfinite_skipped": nf_ctde,
         }
 
     def _minibatch(self, samples: list[Any], mb: np.ndarray, sizes: np.ndarray | None, T: _Tensors,
@@ -2482,7 +2491,14 @@ class Learner:
                 acc.critic_gn += gn_c.reshape(()) if ok else 0.0
         if ok and self._ctde_params:
             gn_ctde = torch.nn.utils.clip_grad_norm_(self._ctde_params, cfg.grad_clip)
-            ok = bool(torch.isfinite(gn_ctde))
+            ctde_ok = bool(torch.isfinite(gn_ctde))
+            ok = ctde_ok
+            if self._ctde_acc is not None:
+                with torch.no_grad():
+                    if ctde_ok:
+                        self._ctde_acc[3] += gn_ctde.reshape(())
+                    else:
+                        self._ctde_acc[4] += 1.0
         if ok:
             self._minibatch_lr(kl_sum / den["pol"], acc)
             if self.scaler is not None:

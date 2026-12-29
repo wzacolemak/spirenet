@@ -94,13 +94,26 @@ def test_configs_enable_part_a_and_ctde():
         assert m.macro_pubrun_fix_v1 is True
         assert m.calc6r6_inputs_v1 is True
         assert m.ctde_critic_v1 is True
-        assert cfg.ppo.specialist_v2_lr_mult == 5.0
         assert cfg.ppo.ctde_critic is not None
         assert cfg.ppo.ctde_critic.warmup_updates == 20
         assert cfg.ppo.ctde_critic.ramp_updates == 30
         assert cfg.ppo.ctde_critic.max_beta == 0.75
         assert cfg.ppo.ctde_critic.ev_guard_margin == 0.02
         assert cfg.ppo.ctde_critic.distill_public_value is True
+    ic = load_config(IRONCLAD_CFG)
+    assert ic.ppo.lr == pytest.approx(1.2e-5)
+    assert ic.ppo.grad_clip == pytest.approx(0.5)
+    assert ic.ppo.ally_coop_v1_lr_mult == pytest.approx(2.0)
+    assert ic.ppo.specialist_v2_lr_mult == pytest.approx(2.0)
+    assert ic.ppo.ctde_critic is not None and ic.ppo.ctde_critic.lr_mult == pytest.approx(3.0)
+    assert ic.learner.milestone_every_updates == 25
+    assert ic.learner.milestone_keep == 5
+    assert ic.learner.keep_best is True
+    assert ic.learner.best_min_games == 200
+    for path in (SILENT_L4_CFG, SILENT_LOCAL_CFG):
+        sc = load_config(path)
+        assert sc.ppo.specialist_v2_lr_mult == 5.0
+        assert sc.ppo.ctde_critic is not None and sc.ppo.ctde_critic.lr_mult == 10.0
     l4 = load_config(SILENT_L4_CFG)
     assert l4.ppo.micro_tokens == 12288
     assert l4.learner.micro_tokens == 12288
@@ -302,6 +315,8 @@ def test_ctde_ipc_and_learner_warmup_ramp_ev_guard(tmp_path: Path):
     # Update 0: warmup -> beta_eff == 0.0, ctde_start_update == 0
     m0 = learner.update([dec])
     assert "ctde_critic" in m0
+    assert "grad_norm" in m0["ctde_critic"]
+    assert m0["ctde_critic"]["nonfinite_skipped"] == 0
     assert m0["ctde_critic"]["beta_sched"] == 0.0
     assert m0["ctde_critic"]["beta_eff"] == 0.0
     assert m0["ctde_critic"]["start_update"] == 0
@@ -315,6 +330,32 @@ def test_ctde_ipc_and_learner_warmup_ramp_ev_guard(tmp_path: Path):
     learner2 = Learner(net2, tok, ppo, device=torch.device("cpu"), fast=False, plan_k=cfg.model.plan_slots)
     learner2.load(ckpt)
     assert learner2._ctde_start_update == 0
+
+    # Reload with allow_config_change=True must apply lowered lr, lr_mults, and grad_clip to AdamW param_groups
+    ppo_tuned = dataclasses.replace(
+        ppo,
+        lr=1.2e-5,
+        grad_clip=0.5,
+        ally_coop_v1_lr_mult=2.0,
+        specialist_v2_lr_mult=2.0,
+        ctde_critic=dataclasses.replace(ppo.ctde_critic, lr_mult=3.0),
+    )
+    net3 = SpireNet(tok.layout, cfg.model.config(), catalog)
+    learner3 = Learner(net3, tok, ppo_tuned, device=torch.device("cpu"), fast=False, plan_k=cfg.model.plan_slots)
+    learner3.load(ckpt, allow_config_change=True)
+    assert learner3.cfg.grad_clip == pytest.approx(0.5)
+    for g in learner3.opt.param_groups:
+        if g.get("ally_coop_v1"):
+            assert g["lr_mult"] == pytest.approx(2.0)
+            assert g["lr"] == pytest.approx(2.4e-5)
+        elif g.get("specialist_v2"):
+            assert g["lr_mult"] == pytest.approx(2.0)
+            assert g["lr"] == pytest.approx(2.4e-5)
+        elif g.get("ctde_critic"):
+            assert g["lr_mult"] == pytest.approx(3.0)
+            assert g["lr"] == pytest.approx(3.6e-5)
+        elif not g.get("critic"):
+            assert g["lr"] == pytest.approx(1.2e-5 * g.get("lr_mult", 1.0))
 
     # Update 1: elapsed == 1 >= warmup_updates (1) -> ramp active
     dec1 = ipc.decode_segment(blob)
