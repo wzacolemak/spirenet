@@ -427,7 +427,7 @@
  "gpu_interval_s": 15.0,
  "outcome_window": 2000,
  "heartbeat_timeout_s": 900.0,
- "max_actor_restarts": 20,
+ "max_actor_restarts": 100,
  "eval": {
   "enabled": false,
   "panel": "",
