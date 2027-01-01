@@ -91,42 +91,42 @@
   "micro_tokens": 12288,
   "clip": 0.2,
   "adv_norm": true,
-  "ent_coef": 0.003,
+  "ent_coef": 0.0015,
   "ent_coef_by_kind": [
    [
     8,
-    0.03
+    0.015
    ],
    [
     5,
-    0.03
+    0.015
    ],
    [
     7,
-    0.03
+    0.015
    ]
   ],
   "ent_coef_seat_scaled": false,
   "exploration_by_kind": [
    [
     8,
-    0.025
+    0.012
    ],
    [
     5,
-    0.025
+    0.012
    ],
    [
     7,
-    0.025
+    0.012
    ],
    [
     1,
-    0.01
+    0.005
    ],
    [
     6,
-    0.025
+    0.012
    ]
   ],
   "exploration_choice_uniform": true,
@@ -134,31 +134,31 @@
   "uniform_kl_by_kind": [
    [
     8,
-    0.003
+    0.0015
    ],
    [
     5,
-    0.003
+    0.0015
    ],
    [
     7,
-    0.003
+    0.0015
    ],
    [
     1,
-    0.001
+    0.0005
    ],
    [
     2,
-    0.0005
+    0.00025
    ],
    [
     3,
-    0.0005
+    0.00025
    ],
    [
     6,
-    0.001
+    0.0005
    ]
   ],
   "ent_normalize": false,
@@ -169,12 +169,12 @@
   "aux_floors": 0.1,
   "aux_hp": 0.1,
   "floors_scale": 50.0,
-  "lr": 2.5e-05,
-  "ally_coop_v1_lr_mult": 8.0,
-  "specialist_v2_lr_mult": 5.0,
+  "lr": 1.2e-05,
+  "ally_coop_v1_lr_mult": 2.0,
+  "specialist_v2_lr_mult": 2.0,
   "ctde_critic": {
    "vf_coef": 0.5,
-   "lr_mult": 10.0,
+   "lr_mult": 3.0,
    "warmup_updates": 20,
    "ramp_updates": 30,
    "max_beta": 0.75,
@@ -191,10 +191,10 @@
    0.999
   ],
   "adam_eps": 1e-05,
-  "grad_clip": 1.0,
+  "grad_clip": 0.5,
   "target_kl": 0.02,
   "kl_lr_target": 0.003,
-  "ema_decay": 0.985,
+  "ema_decay": 0.992,
   "bf16": true,
   "fp16": false,
   "recompute_values": false,
@@ -245,7 +245,7 @@
    "fade_updates": 1000,
    "floor_removal": 0.0
   },
-  "combat_temperature": 0.85,
+  "combat_temperature": 0.75,
   "gae": {
    "gamma": 1.0,
    "lam": 0.99,
